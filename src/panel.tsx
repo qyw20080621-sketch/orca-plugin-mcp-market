@@ -22,6 +22,7 @@ import type { OrcaNode, PanelContext } from 'orca'
 import { agentName, translator } from './ui/i18n.ts'
 import {
   announceRestart,
+  attachPanelSignal,
   browseCatalog,
   buildGlobalSnippet,
   dismissRestart,
@@ -200,6 +201,7 @@ function ScopeFooter(): OrcaNode {
 }
 
 export function setup(ctx: PanelContext): void {
+  attachPanelSignal(ctx.signal)
   // Worker 广播的状态变更：刷新列表并把“需要重启”的提示持续显示在面板顶部
   ctx.subscriptions.push(
     plugin.on('mcp.changed', (event) => {

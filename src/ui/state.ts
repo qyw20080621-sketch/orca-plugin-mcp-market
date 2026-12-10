@@ -1,6 +1,6 @@
 // 面板状态与 Worker 交互层：所有 atom 均为模块级，面板重挂载时回到初始值。
 // 约定：只有事件处理器 / 异步回调才调用 set/update（渲染期只读）。
-import { atom, files, plugin, set, update } from 'orca'
+import { atom, files, plugin, read, set, update } from 'orca'
 import {
   AGENT_IDS,
   type AgentId,
@@ -94,6 +94,10 @@ export interface UpdateDraft {
   serverName: string
   candidate: UpdateCandidate
   secrets: Record<string, SecretDraft>
+  /** 已在磁盘上存在且脱敏展示（***REDACTED***）的明文字段：用户未改动时跳过覆盖以保留原密钥 */
+  preservedLiteralKeys?: string[]
+  /** 用户在更新表单中显式编辑过的敏感字段键 */
+  touchedSecretKeys?: string[]
 }
 
 export interface UpdateResult {
@@ -194,6 +198,29 @@ export const installerAtom = atom<InstallerDraft | null>(null)
 let draftSeq = 0
 let currentDraftId: string | null = null
 let planToken = 0
+let installedToken = 0
+let backupsToken = 0
+let searchToken = 0
+let panelSignal: AbortSignal | null = null
+
+export function attachPanelSignal(signal: AbortSignal): void {
+  panelSignal = signal
+  signal.addEventListener(
+    'abort',
+    () => {
+      planToken += 1
+      installedToken += 1
+      backupsToken += 1
+      searchToken += 1
+    },
+    { once: true }
+  )
+}
+
+function isPanelActive(capturedSignal: AbortSignal | null): boolean {
+  if (!capturedSignal) return true
+  return !capturedSignal.aborted && panelSignal === capturedSignal
+}
 
 function nextDraftId(): string {
   draftSeq += 1
@@ -212,51 +239,69 @@ function activeDraftIs(id: string): boolean {
 // ---------------------------------------------------------------- 读取封装
 
 export async function loadInstalled(): Promise<void> {
+  const sig = panelSignal
+  const token = ++installedToken
   set(installedLoadingAtom, true)
   try {
     const out = await plugin.request('mcp.listInstalled')
+    if (!isPanelActive(sig) || token !== installedToken) return
     set(installedAtom, out)
     set(installedErrorAtom, null)
   } catch (err) {
+    if (!isPanelActive(sig) || token !== installedToken) return
     set(installedErrorAtom, errorMessage(err))
   } finally {
-    set(installedLoadingAtom, false)
+    if (isPanelActive(sig) && token === installedToken) {
+      set(installedLoadingAtom, false)
+    }
   }
 }
 
 export async function loadSettings(): Promise<void> {
+  const sig = panelSignal
   try {
     const out = await plugin.request('mcp.getSettings')
+    if (!isPanelActive(sig)) return
     set(settingsAtom, out)
     set(settingsErrorAtom, null)
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(settingsErrorAtom, errorMessage(err))
   }
 }
 
 export async function loadBackups(): Promise<void> {
+  const sig = panelSignal
+  const token = ++backupsToken
   set(backupsLoadingAtom, true)
   try {
     const out = await plugin.request('mcp.listBackups')
+    if (!isPanelActive(sig) || token !== backupsToken) return
     set(backupsAtom, out.backups)
     set(backupsErrorAtom, null)
   } catch (err) {
+    if (!isPanelActive(sig) || token !== backupsToken) return
     set(backupsErrorAtom, errorMessage(err))
   } finally {
-    set(backupsLoadingAtom, false)
+    if (isPanelActive(sig) && token === backupsToken) {
+      set(backupsLoadingAtom, false)
+    }
   }
 }
 
 export async function patchSettings(patch: Partial<PluginSettings>): Promise<void> {
+  const sig = panelSignal
   set(settingsBusyAtom, true)
   set(settingsErrorAtom, null)
   try {
     const next = await plugin.request('mcp.updateSettings', patch)
+    if (!isPanelActive(sig)) return
     set(settingsAtom, next)
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(settingsErrorAtom, errorMessage(err))
   } finally {
-    set(settingsBusyAtom, false)
+    if (isPanelActive(sig)) set(settingsBusyAtom, false)
   }
 }
 
@@ -265,6 +310,8 @@ export async function runSearch(
   source: SearchSourceFilter,
   sort: SortMode
 ): Promise<void> {
+  const sig = panelSignal
+  const token = ++searchToken
   set(searchLoadingAtom, true)
   set(searchErrorAtom, null)
   try {
@@ -275,34 +322,46 @@ export async function runSearch(
       sort,
       limit: 20
     })
+    if (!isPanelActive(sig) || token !== searchToken) return
     set(searchAtom, out)
   } catch (err) {
+    if (!isPanelActive(sig) || token !== searchToken) return
     set(searchErrorAtom, errorMessage(err))
     set(searchAtom, null)
   } finally {
-    set(searchLoadingAtom, false)
+    if (isPanelActive(sig) && token === searchToken) {
+      set(searchLoadingAtom, false)
+    }
   }
 }
 
 /** Discover 首次打开时的“浏览”兜底检索（由 Worker 使用设置里的默认排序）。 */
 export async function browseCatalog(): Promise<void> {
+  const sig = panelSignal
+  const token = ++searchToken
   set(searchLoadingAtom, true)
   set(searchErrorAtom, null)
   try {
     const out = await plugin.request('mcp.search', { source: 'all', limit: 20 })
+    if (!isPanelActive(sig) || token !== searchToken) return
     set(searchAtom, out)
   } catch (err) {
+    if (!isPanelActive(sig) || token !== searchToken) return
     set(searchErrorAtom, errorMessage(err))
   } finally {
-    set(searchLoadingAtom, false)
+    if (isPanelActive(sig) && token === searchToken) {
+      set(searchLoadingAtom, false)
+    }
   }
 }
 
 export async function runCheckUpdates(): Promise<void> {
+  const sig = panelSignal
   set(updatesLoadingAtom, true)
   set(updatesErrorAtom, null)
   try {
     const out = await plugin.request('mcp.checkUpdates', {})
+    if (!isPanelActive(sig)) return
     set(updatesAtom, out)
     const changed = out.candidates.filter((candidate) => candidate.hasChanges)
     const [single] = changed
@@ -311,21 +370,54 @@ export async function runCheckUpdates(): Promise<void> {
       set(updateDraftAtom, makeUpdateDraft(single))
     }
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(updatesErrorAtom, errorMessage(err))
   } finally {
-    set(updatesLoadingAtom, false)
+    if (isPanelActive(sig)) set(updatesLoadingAtom, false)
   }
 }
 
 // ---------------------------------------------------------------- 更新
 
+function extractEnvRefName(raw: string): string | null {
+  const m = /^\s*(?:(?:Bearer|Token|Basic|ApiKey|Api-Key)\s+)?\$\{([A-Za-z_][A-Za-z0-9_]*)\}\s*$/i.exec(raw)
+  return m ? m[1] : null
+}
+
 function makeUpdateDraft(candidate: UpdateCandidate): UpdateDraft {
+  const fields = candidate.latestOption?.fields ?? []
+  const secrets = defaultSecretDrafts(fields)
+  const preservedLiteralKeys: string[] = []
+
+  const existing = read(installedAtom)
+    ?.agents.find((a) => a.agentId === candidate.agentId)
+    ?.entries.find((e) => e.name === candidate.serverName)
+
+  if (existing) {
+    for (const field of fields) {
+      const k = secretFieldKey(field)
+      const val =
+        field.target === 'env' ? existing.config.env?.[field.key] : existing.config.headers?.[field.key]
+      if (!val) continue
+      if (val === '***REDACTED***') {
+        preservedLiteralKeys.push(k)
+      } else {
+        const refName = extractEnvRefName(val)
+        if (refName) {
+          secrets[k] = { mode: 'envRef', value: refName }
+        }
+      }
+    }
+  }
+
   return {
     key: entryKey(candidate.agentId, candidate.serverName),
     agentId: candidate.agentId,
     serverName: candidate.serverName,
     candidate,
-    secrets: defaultSecretDrafts(candidate.latestOption?.fields ?? [])
+    secrets,
+    preservedLiteralKeys,
+    touchedSecretKeys: []
   }
 }
 
@@ -339,11 +431,24 @@ export function closeUpdateDiff(): void {
 }
 
 export function patchUpdateSecrets(draft: UpdateDraft, next: Record<string, SecretDraft>): void {
-  set(updateDraftAtom, { ...draft, secrets: next })
+  const touched = new Set(draft.touchedSecretKeys ?? [])
+  for (const [k, v] of Object.entries(next)) {
+    const prev = draft.secrets[k]
+    if (!prev || prev.mode !== v.mode || prev.value !== v.value) {
+      touched.add(k)
+    }
+  }
+  set(updateDraftAtom, { ...draft, secrets: next, touchedSecretKeys: [...touched] })
 }
 
 export async function applyUpdate(draft: UpdateDraft): Promise<void> {
-  const fields = draft.candidate.latestOption?.fields ?? []
+  const sig = panelSignal
+  const preserved = new Set(draft.preservedLiteralKeys ?? [])
+  const touched = new Set(draft.touchedSecretKeys ?? [])
+  const fields = (draft.candidate.latestOption?.fields ?? []).filter((field) => {
+    const k = secretFieldKey(field)
+    return !preserved.has(k) || touched.has(k)
+  })
   const built = buildFieldSecrets(fields, draft.secrets)
   if (built.issue) {
     set(updateResultAtom, { key: draft.key, status: 'issue', issue: built.issue })
@@ -355,8 +460,10 @@ export async function applyUpdate(draft: UpdateDraft): Promise<void> {
     const res = await plugin.request('mcp.applyUpdate', {
       agentId: draft.agentId,
       serverName: draft.serverName,
+      ...(draft.candidate.latestOption?.id ? { transportId: draft.candidate.latestOption.id } : {}),
       ...(built.secrets.length > 0 ? { secrets: built.secrets } : {})
     })
+    if (!isPanelActive(sig)) return
     announceRestart(res.requiresRestartAgents, 'update')
     set(updateResultAtom, {
       key: draft.key,
@@ -386,9 +493,10 @@ export async function applyUpdate(draft: UpdateDraft): Promise<void> {
     }
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(updateResultAtom, { key: draft.key, status: 'failed', message: errorMessage(err) })
   } finally {
-    set(updateBusyAtom, false)
+    if (isPanelActive(sig)) set(updateBusyAtom, false)
   }
 }
 
@@ -399,6 +507,7 @@ export async function uninstallEntry(
   serverName: string,
   force = false
 ): Promise<void> {
+  const sig = panelSignal
   const key = entryKey(agentId, serverName)
   set(uninstallBusyAtom, key)
   set(uninstallResultAtom, null)
@@ -408,8 +517,22 @@ export async function uninstallEntry(
       serverName,
       ...(force ? { force: true } : {})
     })
+    if (!isPanelActive(sig)) return
     set(uninstallConfirmAtom, null)
     set(uninstallDriftAtom, null)
+    if (res.removed) {
+      update(updateDraftAtom, (prev) => (prev && prev.key === key ? null : prev))
+      update(updatesAtom, (prev) =>
+        prev
+          ? {
+              ...prev,
+              candidates: prev.candidates.filter(
+                (c) => !(c.agentId === agentId && c.serverName === serverName)
+              )
+            }
+          : prev
+      )
+    }
     announceRestart(res.requiresRestartAgents, 'uninstall')
     set(uninstallResultAtom, {
       key,
@@ -418,25 +541,29 @@ export async function uninstallEntry(
     })
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(uninstallResultAtom, { key, status: 'failed', message: errorMessage(err) })
   } finally {
-    set(uninstallBusyAtom, null)
+    if (isPanelActive(sig)) set(uninstallBusyAtom, null)
   }
 }
 
 export async function restoreBackup(backupId: string): Promise<void> {
+  const sig = panelSignal
   set(restoreBusyAtom, backupId)
   set(restoreResultAtom, null)
   try {
     const res = await plugin.request('mcp.restoreBackup', { backupId })
+    if (!isPanelActive(sig)) return
     set(restoreConfirmAtom, null)
     announceRestart(res.requiresRestartAgents, 'restore')
     set(restoreResultAtom, { backupId, status: 'restored' })
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
+    if (!isPanelActive(sig)) return
     set(restoreResultAtom, { backupId, status: 'failed', message: errorMessage(err) })
   } finally {
-    set(restoreBusyAtom, null)
+    if (isPanelActive(sig)) set(restoreBusyAtom, null)
   }
 }
 
@@ -571,6 +698,7 @@ export async function openCatalogInstaller(
   targets: AgentId[],
   policy: ConflictPolicy
 ): Promise<void> {
+  const sig = panelSignal
   const draft: InstallerDraft = {
     ...baseDraft('catalog', targets, policy),
     source: item.source,
@@ -587,43 +715,52 @@ export async function openCatalogInstaller(
       source: item.source,
       sourceId: item.sourceId
     })
-    if (!activeDraftIs(draft.id)) return
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
+    const latest = read(installerAtom)
+    if (!latest || latest.id !== draft.id) return
     const preferred =
       details.transports.find((option) => option.transport === 'stdio') ?? details.transports[0]
     const withDetails: InstallerDraft = {
-      ...draft,
-      title: details.title || draft.title,
+      ...latest,
+      title: details.title || latest.title,
       version: details.version,
       loadingDetails: false,
       detailsError: null,
       transportId: preferred?.id ?? '',
-      serverName: draft.serverName || details.suggestedName,
+      serverName: latest.serverName || details.suggestedName,
       secrets: preferred ? defaultSecretDrafts(preferred.fields) : {},
       details
     }
     applyDraft(withDetails)
     void replan(withDetails, true)
   } catch (err) {
-    if (!activeDraftIs(draft.id)) return
-    applyDraft({ ...draft, loadingDetails: false, detailsError: errorMessage(err) })
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
+    update(installerAtom, (prev) =>
+      prev && prev.id === draft.id
+        ? { ...prev, loadingDetails: false, detailsError: errorMessage(err) }
+        : prev
+    )
   }
 }
 
 export async function reloadDetails(draft: InstallerDraft): Promise<void> {
   if (draft.mode !== 'catalog' || draft.source === 'manual') return
+  const sig = panelSignal
   applyDraft({ ...draft, loadingDetails: true, detailsError: null })
   try {
     const details = await plugin.request('mcp.serverDetails', {
       source: draft.source,
       sourceId: draft.sourceId
     })
-    if (!activeDraftIs(draft.id)) return
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
+    const latest = read(installerAtom)
+    if (!latest || latest.id !== draft.id) return
     const preferred =
-      details.transports.find((option) => option.id === draft.transportId) ??
+      details.transports.find((option) => option.id === latest.transportId) ??
       details.transports.find((option) => option.transport === 'stdio') ??
       details.transports[0]
     const next: InstallerDraft = {
-      ...draft,
+      ...latest,
       details,
       loadingDetails: false,
       detailsError: null,
@@ -633,8 +770,12 @@ export async function reloadDetails(draft: InstallerDraft): Promise<void> {
     applyDraft(next)
     void replan(next, true)
   } catch (err) {
-    if (!activeDraftIs(draft.id)) return
-    applyDraft({ ...draft, loadingDetails: false, detailsError: errorMessage(err) })
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
+    update(installerAtom, (prev) =>
+      prev && prev.id === draft.id
+        ? { ...prev, loadingDetails: false, detailsError: errorMessage(err) }
+        : prev
+    )
   }
 }
 
@@ -820,6 +961,8 @@ export function buildInstallPayload(
 
 /** 执行预检查；`silent` 用于输入过程中的自动检查（未填完不打扰用户）。 */
 export async function replan(draft: InstallerDraft, silent = false): Promise<void> {
+  const sig = panelSignal
+  const token = ++planToken
   const built = buildInstallPayload(draft)
   if ('issue' in built) {
     if (silent) {
@@ -832,16 +975,15 @@ export async function replan(draft: InstallerDraft, silent = false): Promise<voi
     return
   }
 
-  const token = ++planToken
   applyDraft({ ...draft, planning: true, planError: null })
   try {
     const plan = await plugin.request('mcp.planInstall', built.payload)
-    if (token !== planToken || !activeDraftIs(draft.id)) return
+    if (!isPanelActive(sig) || token !== planToken || !activeDraftIs(draft.id)) return
     update(installerAtom, (prev) =>
       prev && prev.id === draft.id ? { ...prev, plan, planning: false, planError: null } : prev
     )
   } catch (err) {
-    if (token !== planToken || !activeDraftIs(draft.id)) return
+    if (!isPanelActive(sig) || token !== planToken || !activeDraftIs(draft.id)) return
     update(installerAtom, (prev) =>
       prev && prev.id === draft.id
         ? {
@@ -857,6 +999,7 @@ export async function replan(draft: InstallerDraft, silent = false): Promise<voi
 
 /** 确认安装：再次复用同一份载荷，成功后刷新已安装列表并提示需要重启的 Agent。 */
 export async function submitInstall(draft: InstallerDraft): Promise<void> {
+  const sig = panelSignal
   const built = buildInstallPayload(draft)
   if ('issue' in built) {
     applyDraft({ ...draft, installError: built.issue })
@@ -865,14 +1008,22 @@ export async function submitInstall(draft: InstallerDraft): Promise<void> {
   applyDraft({ ...draft, installing: true, installError: null, result: null })
   try {
     const result = await plugin.request('mcp.install', built.payload)
-    if (!activeDraftIs(draft.id)) return
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
     update(installerAtom, (prev) =>
       prev && prev.id === draft.id ? { ...prev, installing: false, result } : prev
     )
     announceRestart(result.requiresRestartAgents, 'install')
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
-    if (!activeDraftIs(draft.id)) return
-    applyDraft({ ...draft, installing: false, installError: { code: 'request', detail: errorMessage(err) } })
+    if (!isPanelActive(sig) || !activeDraftIs(draft.id)) return
+    update(installerAtom, (prev) =>
+      prev && prev.id === draft.id
+        ? {
+            ...prev,
+            installing: false,
+            installError: { code: 'request' as const, detail: errorMessage(err) }
+          }
+        : prev
+    )
   }
 }

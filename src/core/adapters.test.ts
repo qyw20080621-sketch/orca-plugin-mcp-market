@@ -271,3 +271,96 @@ test('preserves 4-space indent, CRLF line endings, and DSH llm-pi-ai comments/bl
     assert.equal(await fs.readFile(dshPath, 'utf8'), DSH_FIXTURE)
   })
 })
+
+test('DSH overwrite of first sibling in multi-entry insert block preserves next sibling and trailing items', async () => {
+  await withTmpHome(async (home) => {
+    const dsh = getAgentAdapter('dsh')
+    const dshPath = dsh.resolveConfigPath(home)
+    await fs.mkdir(path.dirname(dshPath), { recursive: true })
+
+    const multiSibling = `# header comment
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    model: test
+- insert:
+    - id: first-srv-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: first-srv
+        transport: stdio
+        command: old-cmd1
+    # keep this comment for second-srv
+    - id: second-srv-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: second-srv
+        transport: stdio
+        command: cmd2
+- id: trailing-item
+  name: "@deepseek-ai/other"
+`
+    await fs.writeFile(dshPath, multiSibling, 'utf8')
+
+    await dsh.upsert(
+      dshPath,
+      'first-srv',
+      { transport: 'stdio', command: 'new-cmd1', args: ['--v2'] },
+      { replaceExisting: true }
+    )
+
+    const rawAfter = await fs.readFile(dshPath, 'utf8')
+    assert.ok(rawAfter.includes('- id: second-srv-id'), 'must NOT swallow next sibling - id line')
+    assert.ok(rawAfter.includes('# keep this comment for second-srv'), 'must preserve sibling comment')
+    assert.ok(rawAfter.includes('- id: trailing-item'), 'must preserve trailing top-level item')
+    assert.ok(rawAfter.includes('- id: llm-pi-ai'), 'must preserve llm-pi-ai block')
+
+    const readBack = await dsh.read(dshPath)
+    assert.equal(readBack.parseError, undefined)
+    assert.deepEqual(
+      readBack.records.map((r) => r.name).sort(),
+      ['first-srv', 'second-srv']
+    )
+    assert.equal(readBack.records.find((r) => r.name === 'second-srv')?.spec.command, 'cmd2')
+    assert.equal(readBack.records.find((r) => r.name === 'first-srv')?.spec.command, 'new-cmd1')
+  })
+})
+
+test('TOML handles CRLF, dotted/hyphenated names, quoted bracket headers in Orca blocks, and JSON ignores prototype keys', async () => {
+  await withTmpHome(async (home) => {
+    const codex = getAgentAdapter('codex')
+    const codexPath = codex.resolveConfigPath(home)
+    await fs.mkdir(path.dirname(codexPath), { recursive: true })
+
+    const crlfToml =
+      '# CRLF config\r\n' +
+      'model = "gpt-6.1"\r\n' +
+      '\r\n' +
+      '# BEGIN ORCA MCP SERVERS\r\n' +
+      '[mcp_servers."orca[1]"] # [keep]\r\n' +
+      'command = "orca-mcp"\r\n' +
+      '# END ORCA MCP SERVERS\r\n'
+    await fs.writeFile(codexPath, crlfToml, 'utf8')
+
+    const initial = await codex.read(codexPath)
+    assert.equal(initial.parseError, undefined)
+    assert.equal(initial.records.find((r) => r.name === 'orca[1]')?.orcaManaged, true)
+
+    await codex.upsert(codexPath, 'com.acme.demo-1', STDIO_SPEC)
+    const afterInstall = await codex.read(codexPath)
+    assert.equal(afterInstall.parseError, undefined)
+    assert.deepEqual(afterInstall.records.find((r) => r.name === 'com.acme.demo-1')?.spec, STDIO_SPEC)
+
+    assert.equal(await codex.remove(codexPath, 'com.acme.demo-1'), true)
+    assert.equal(await fs.readFile(codexPath, 'utf8'), crlfToml, 'CRLF TOML must round-trip byte-for-byte')
+
+    // JSON adapter must not match prototype keys like toString / constructor
+    const cursor = getAgentAdapter('cursor')
+    const cursorPath = cursor.resolveConfigPath(home)
+    await fs.mkdir(path.dirname(cursorPath), { recursive: true })
+    await fs.writeFile(cursorPath, CURSOR_FIXTURE, 'utf8')
+    assert.equal(await cursor.remove(cursorPath, 'toString'), false)
+    assert.equal(await cursor.remove(cursorPath, 'constructor'), false)
+    assert.equal(await fs.readFile(cursorPath, 'utf8'), CURSOR_FIXTURE)
+  })
+})

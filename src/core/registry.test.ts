@@ -215,3 +215,49 @@ test('parses pypi and oci packages from Official MCP Registry v0.1', async () =>
   assert.equal(details.transports[1].spec.command, 'docker')
   assert.deepEqual(details.transports[1].spec.args, ['run', '-i', '--rm', 'ghcr.io/org/mcp-tool:0.5.0'])
 })
+
+test('merges Official Registry before Smithery deterministically under relevance sort regardless of latency', async () => {
+  const mockFetch: FetchLike = async (input) => {
+    const url = String(input)
+    if (url.includes('registry.modelcontextprotocol.io')) {
+      await new Promise((r) => setTimeout(r, 35))
+      return new Response(
+        JSON.stringify({
+          servers: [
+            {
+              server: {
+                name: 'com.official/demo',
+                title: 'Official Demo',
+                version: '1.0.0',
+                remotes: [{ type: 'streamable-http', url: 'https://official.example.com/mcp' }]
+              }
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response(
+      JSON.stringify({
+        servers: [
+          {
+            qualifiedName: 'smithery-demo',
+            displayName: 'Smithery Demo',
+            description: 'demo',
+            remote: true
+          }
+        ]
+      }),
+      { status: 200 }
+    )
+  }
+
+  const client = new RegistryClient(mockFetch)
+  const out = await client.search(
+    { query: 'demo', source: 'all', sort: 'relevance', limit: 10 },
+    { enableOfficialRegistry: true, enableSmithery: true }
+  )
+  assert.equal(out.items.length, 2)
+  assert.equal(out.items[0].source, 'official-registry')
+  assert.equal(out.items[1].source, 'smithery')
+})

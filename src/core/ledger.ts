@@ -139,6 +139,8 @@ export function buildLedgerEntry(params: {
   agentId: AgentId
   serverName: string
   installedSpec: McpServerConfigSpec
+  /** 适配器写入后回读到的磁盘规范配置（若与 installedSpec 在传输方言上有归一化差异，用于准确漂移哈希） */
+  diskSpec?: McpServerConfigSpec
   secretFields: SecretFieldMeta[]
   source: RegistrySource
   sourceId: string
@@ -156,7 +158,7 @@ export function buildLedgerEntry(params: {
     agentId: params.agentId,
     serverName: params.serverName,
     hashSalt: salt,
-    configHash: computeSaltedConfigHash(params.installedSpec, salt),
+    configHash: computeSaltedConfigHash(params.diskSpec ?? params.installedSpec, salt),
     redactedHash: computeRedactedHash(params.installedSpec, params.secretFields),
     redactedConfig: redacted,
     secretFields: params.secretFields.map((s) => ({ ...s })),

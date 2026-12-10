@@ -3,10 +3,31 @@ import type { McpSecretFieldMode, McpSecretInput, McpServerConfigSpec } from '..
 
 export const REDACTED_MARKER = '***REDACTED***'
 
-const ENV_REF_ONLY_RE = /^\s*(?:Bearer\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}\s*$/i
+const ENV_REF_ONLY_RE =
+  /^\s*(?:(?:Bearer|Token|Basic|ApiKey|Api-Key)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}\s*$/i
 const SENSITIVE_KEY_RE =
   /(?:api[_-]?key|token|secret|password|passphrase|authorization|bearer|credential|private[_-]?key|access[_-]?key|cookie|x-api-key)/i
 const SENSITIVE_QUERY_PARAM_RE = /(api[_-]?key|token|secret|key|auth|password)/i
+const SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function isReservedObjectKey(key: string): boolean {
+  return RESERVED_OBJECT_KEYS.has(key)
+}
+
+/**
+ * 严格校验 MCP Server 名称：仅允许字母/数字开头，后接字母/数字/点/下划线/连字符，
+ * 禁止 `..`、路径分隔符、引号、方括号、换行、空白、YAML/TOML 元字符与原型污染键。
+ */
+export function isValidServerName(raw: string): boolean {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed !== raw.trim()) return false
+  if (!SERVER_NAME_RE.test(trimmed)) return false
+  if (trimmed.includes('..') || trimmed.endsWith('.')) return false
+  if (isReservedObjectKey(trimmed)) return false
+  return true
+}
 
 export interface SecretFieldMeta {
   target: 'env' | 'header'
@@ -111,6 +132,10 @@ function redactUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl)
     let changed = false
+    if (parsed.password && !isEnvRefExpression(decodeURIComponent(parsed.password))) {
+      parsed.password = 'REDACTED'
+      changed = true
+    }
     for (const [k, v] of parsed.searchParams.entries()) {
       if (SENSITIVE_QUERY_PARAM_RE.test(k) && v && !isEnvRefExpression(v)) {
         parsed.searchParams.set(k, REDACTED_MARKER)

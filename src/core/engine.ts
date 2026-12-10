@@ -1,33 +1,34 @@
 import * as os from 'node:os'
-import type {
-  ActiveAgentHint,
-  AgentId,
-  AgentInstallScanResult,
-  ApplyUpdateInput,
-  ApplyUpdateOutput,
-  CatalogServerDetails,
-  CatalogTransportOption,
-  CheckUpdatesInput,
-  CheckUpdatesOutput,
-  ConflictKind,
-  InstallOutput,
-  InstallPayload,
-  InstallPlanItem,
-  InstallResultItem,
-  InstalledMcpEntry,
-  ListBackupsOutput,
-  ListInstalledOutput,
-  McpSecretInput,
-  McpServerConfigSpec,
-  PlanInstallOutput,
-  PluginSettings,
-  RestoreBackupOutput,
-  SearchInput,
-  SearchOutput,
-  UninstallInput,
-  UninstallOutput,
-  UpdateCandidate,
-  UpdateDiffField
+import {
+  AGENT_IDS,
+  type ActiveAgentHint,
+  type AgentId,
+  type AgentInstallScanResult,
+  type ApplyUpdateInput,
+  type ApplyUpdateOutput,
+  type CatalogServerDetails,
+  type CatalogTransportOption,
+  type CheckUpdatesInput,
+  type CheckUpdatesOutput,
+  type ConflictKind,
+  type InstallOutput,
+  type InstallPayload,
+  type InstallPlanItem,
+  type InstallResultItem,
+  type InstalledMcpEntry,
+  type ListBackupsOutput,
+  type ListInstalledOutput,
+  type McpSecretInput,
+  type McpServerConfigSpec,
+  type PlanInstallOutput,
+  type PluginSettings,
+  type RestoreBackupOutput,
+  type SearchInput,
+  type SearchOutput,
+  type UninstallInput,
+  type UninstallOutput,
+  type UpdateCandidate,
+  type UpdateDiffField
 } from '../protocol.ts'
 import { AGENT_DESCRIPTORS, getAgentAdapter, getAllAgentAdapters } from './adapters/index.ts'
 import { atomicRemoveFile, atomicWriteFile, readFileIfExists } from './atomic-fs.ts'
@@ -40,6 +41,8 @@ import {
 import { RegistryClient } from './registry.ts'
 import {
   computeRedactedHash,
+  isReservedObjectKey,
+  isValidServerName,
   REDACTED_MARKER,
   redactConfigSpec,
   resolveInstallSecrets
@@ -64,19 +67,49 @@ export interface EngineOptions {
   now?: () => number
 }
 
+function assertValidAgentId(agentId: unknown): asserts agentId is AgentId {
+  if (typeof agentId !== 'string' || !(AGENT_IDS as readonly string[]).includes(agentId)) {
+    throw new EngineError('invalid_params', `不支持的 Agent 标识: ${String(agentId)}`)
+  }
+}
+
+function validateRecordKeys(rec: Record<string, string> | undefined, label: string): void {
+  if (!rec) return
+  for (const key of Object.keys(rec)) {
+    if (!key.trim() || /[\r\n\0]/.test(key) || isReservedObjectKey(key)) {
+      throw new EngineError('invalid_params', `${label} 键名不合法: "${key}"`)
+    }
+  }
+}
+
 function validateInstallPayload(payload: InstallPayload): void {
   if (!payload || typeof payload !== 'object') {
     throw new EngineError('invalid_params', '安装参数不能为空')
   }
   const name = (payload.serverName ?? '').trim()
-  if (!name || /[\r\n]/.test(name)) {
-    throw new EngineError('invalid_params', 'serverName 不能为空且不能包含换行符')
+  if (!isValidServerName(name)) {
+    throw new EngineError(
+      'invalid_params',
+      'serverName 仅允许字母/数字开头，后接字母/数字/点/下划线/连字符，且不能包含 ".."、路径分隔符、引号、方括号、换行或 YAML 元字符'
+    )
   }
   if (!Array.isArray(payload.targetAgents) || payload.targetAgents.length === 0) {
     throw new EngineError('invalid_params', '至少选择一个目标 Agent')
   }
+  for (const agentId of payload.targetAgents) {
+    assertValidAgentId(agentId)
+  }
   if (!payload.spec || typeof payload.spec !== 'object') {
     throw new EngineError('invalid_params', '缺少 MCP 运行配置 spec')
+  }
+  validateRecordKeys(payload.spec.env, 'env')
+  validateRecordKeys(payload.spec.headers, 'headers')
+  if (payload.secrets) {
+    for (const s of payload.secrets) {
+      if (!s || typeof s.key !== 'string' || !s.key.trim() || /[\r\n\0]/.test(s.key) || isReservedObjectKey(s.key)) {
+        throw new EngineError('invalid_params', `敏感字段键名不合法: "${String(s?.key ?? '')}"`)
+      }
+    }
   }
   if (payload.spec.transport === 'stdio') {
     if (!payload.spec.command || !payload.spec.command.trim()) {
@@ -85,6 +118,15 @@ function validateInstallPayload(payload: InstallPayload): void {
   } else if (payload.spec.transport === 'http' || payload.spec.transport === 'sse') {
     if (!payload.spec.url || !payload.spec.url.trim()) {
       throw new EngineError('invalid_params', `${payload.spec.transport} 传输模式必须提供 url`)
+    }
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(payload.spec.url.trim())
+    } catch {
+      throw new EngineError('invalid_params', `${payload.spec.transport} 的 url 格式不合法`)
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new EngineError('invalid_params', `${payload.spec.transport} 的 url 仅支持 http/https 协议`)
     }
   } else {
     throw new EngineError('invalid_params', `不支持的传输类型: ${String(payload.spec.transport)}`)
@@ -347,7 +389,7 @@ export class McpMarketEngine {
         if (policy === 'rename') {
           const candidate = (payload.renameTo ?? `${serverName}-market`).trim()
           const candidateTaken = scan.records.some((r) => r.name === candidate)
-          if (!candidate || /[\r\n]/.test(candidate) || candidateTaken) {
+          if (!isValidServerName(candidate) || candidateTaken) {
             hasBlocked = true
             items.push({
               agentId,
@@ -356,7 +398,7 @@ export class McpMarketEngine {
               resolvedName: candidate || serverName,
               conflict,
               action: 'blocked',
-              reason: `存在 Orca 托管冲突且重命名目标 "${candidate}" 不可用`,
+              reason: `存在 Orca 托管冲突且重命名目标 "${candidate}" 不可用或名称不合法`,
               before: beforeRedacted,
               after: afterRedacted
             })
@@ -418,7 +460,7 @@ export class McpMarketEngine {
         // rename
         const candidate = (payload.renameTo ?? `${serverName}-2`).trim()
         const candidateConflict = scan.records.find((r) => r.name === candidate)
-        if (!candidate || /[\r\n]/.test(candidate) || candidateConflict) {
+        if (!isValidServerName(candidate) || candidateConflict) {
           hasBlocked = true
           items.push({
             agentId,
@@ -427,7 +469,7 @@ export class McpMarketEngine {
             resolvedName: candidate || serverName,
             conflict,
             action: 'blocked',
-            reason: `重命名目标 "${candidate}" 已存在或非法`,
+            reason: `重命名目标 "${candidate}" 已存在或名称不合法`,
             before: beforeRedacted,
             after: afterRedacted
           })
@@ -507,11 +549,16 @@ export class McpMarketEngine {
           originalId: existingRec?.originalId ?? existingLedger?.originalId
         })
 
+        // 回读刚写入的记录以对齐适配器方言归一化（例如 OpenCode 将 sse 统一序列化为 remote/http），避免误报漂移
+        const postScan = await adapter.read(item.configPath)
+        const writtenRec = postScan.records.find((r) => r.name === item.resolvedName)
+
         const now = this.now()
         const entry = buildLedgerEntry({
           agentId: item.agentId,
           serverName: item.resolvedName,
           installedSpec: resolvedSpec,
+          diskSpec: writtenRec?.spec ?? resolvedSpec,
           secretFields,
           source: payload.source,
           sourceId: payload.sourceId,
@@ -548,9 +595,10 @@ export class McpMarketEngine {
   }
 
   async uninstall(input: UninstallInput): Promise<UninstallOutput> {
-    if (!input || !input.agentId || !input.serverName) {
-      throw new EngineError('invalid_params', '卸载需要提供 agentId 与 serverName')
+    if (!input || !input.agentId || !input.serverName || /[\r\n\0]/.test(input.serverName)) {
+      throw new EngineError('invalid_params', '卸载需要提供合法的 agentId 与 serverName')
     }
+    assertValidAgentId(input.agentId)
     const adapter = getAgentAdapter(input.agentId)
     const configPath = adapter.resolveConfigPath(this.homeDir, this.pathOverrides)
     const scan = await adapter.read(configPath)
@@ -623,6 +671,9 @@ export class McpMarketEngine {
   }
 
   async checkUpdates(input: CheckUpdatesInput = {}): Promise<CheckUpdatesOutput> {
+    if (input.agentId !== undefined) {
+      assertValidAgentId(input.agentId)
+    }
     const ledgerAll = await this.ledger.loadAll()
     const targets = Object.values(ledgerAll).filter((e) => {
       if (e.source === 'manual') return false
@@ -673,9 +724,10 @@ export class McpMarketEngine {
   }
 
   async applyUpdate(input: ApplyUpdateInput): Promise<ApplyUpdateOutput> {
-    if (!input || !input.agentId || !input.serverName) {
-      throw new EngineError('invalid_params', '更新需要提供 agentId 与 serverName')
+    if (!input || !input.agentId || !input.serverName || /[\r\n\0]/.test(input.serverName)) {
+      throw new EngineError('invalid_params', '更新需要提供合法的 agentId 与 serverName')
     }
+    assertValidAgentId(input.agentId)
     const ledgerEntry = await this.ledger.get(input.agentId, input.serverName)
     if (!ledgerEntry) {
       throw new EngineError('invalid_params', `台账中不存在 ${input.agentId}:${input.serverName}`)
@@ -758,10 +810,14 @@ export class McpMarketEngine {
       originalId: existingRec?.originalId ?? ledgerEntry.originalId
     })
 
+    const postScan = await adapter.read(configPath)
+    const writtenRec = postScan.records.find((r) => r.name === input.serverName)
+
     const nextEntry = buildLedgerEntry({
       agentId: input.agentId,
       serverName: input.serverName,
       installedSpec: resolvedSpec,
+      diskSpec: writtenRec?.spec ?? resolvedSpec,
       secretFields: mergedSecretFields,
       source: ledgerEntry.source,
       sourceId: ledgerEntry.sourceId,

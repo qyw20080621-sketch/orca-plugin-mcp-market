@@ -203,10 +203,10 @@ function buildPackageTransportOption(pkg: OfficialPackage, idx: number): Catalog
     fields.push({
       target: 'env',
       key: envVar.name,
-      description: envVar.description,
+      ...(envVar.description !== undefined ? { description: envVar.description } : {}),
       required: Boolean(envVar.isRequired),
       isSecret,
-      defaultValue: envVar.default,
+      ...(envVar.default !== undefined ? { defaultValue: envVar.default } : {}),
       suggestedEnvVar: envVar.name
     })
     if (!isSecret && envVar.default !== undefined) {
@@ -244,11 +244,11 @@ function buildRemoteTransportOption(remote: OfficialRemote, idx: number): Catalo
     fields.push({
       target: 'header',
       key: h.name,
-      description: h.description,
+      ...(h.description !== undefined ? { description: h.description } : {}),
       required: Boolean(h.isRequired),
       isSecret,
-      defaultValue: h.default,
-      valueTemplate: h.value,
+      ...(h.default !== undefined ? { defaultValue: h.default } : {}),
+      ...(h.value !== undefined ? { valueTemplate: h.value } : {}),
       suggestedEnvVar: sanitizeEnvVarName(h.name)
     })
     if (!isSecret && h.default !== undefined) {
@@ -291,6 +291,9 @@ export function parseOfficialWrapper(wrapper: OfficialServerWrapper): CatalogSer
     t.fields.some((f) => f.isSecret && f.required)
   )
 
+  const updatedAt = meta?.updatedAt ?? meta?.publishedAt
+  const iconUrl = srv.icons?.[0]?.src
+
   return {
     source: 'official-registry',
     sourceId: srv.name,
@@ -302,12 +305,12 @@ export function parseOfficialWrapper(wrapper: OfficialServerWrapper): CatalogSer
     trust: {
       namespace,
       isReverseDnsNamespace: namespace.includes('.'),
-      registryStatus: meta?.status,
-      repositoryUrl: srv.repository?.url,
-      websiteUrl: srv.websiteUrl
+      ...(meta?.status !== undefined ? { registryStatus: meta.status } : {}),
+      ...(srv.repository?.url !== undefined ? { repositoryUrl: srv.repository.url } : {}),
+      ...(srv.websiteUrl !== undefined ? { websiteUrl: srv.websiteUrl } : {})
     },
-    updatedAt: meta?.updatedAt ?? meta?.publishedAt,
-    iconUrl: srv.icons?.[0]?.src,
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(iconUrl !== undefined ? { iconUrl } : {}),
     hasRequiredSecrets,
     transports
   }
@@ -323,8 +326,8 @@ function summarizeDetails(details: CatalogServerDetails): CatalogServerSummary {
     version: details.version,
     transportTypes: details.transportTypes,
     trust: details.trust,
-    updatedAt: details.updatedAt,
-    iconUrl: details.iconUrl,
+    ...(details.updatedAt !== undefined ? { updatedAt: details.updatedAt } : {}),
+    ...(details.iconUrl !== undefined ? { iconUrl: details.iconUrl } : {}),
     hasRequiredSecrets: details.hasRequiredSecrets
   }
 }
@@ -343,12 +346,12 @@ export function parseSmitheryListItem(item: SmitheryListItem): CatalogServerSumm
     trust: {
       namespace: ns,
       isReverseDnsNamespace: ns.includes('.'),
-      websiteUrl: item.homepage,
+      ...(item.homepage !== undefined ? { websiteUrl: item.homepage } : {}),
       verifiedOnSmithery: Boolean(item.verified),
-      useCount: typeof item.useCount === 'number' ? item.useCount : undefined
+      ...(typeof item.useCount === 'number' ? { useCount: item.useCount } : {})
     },
-    updatedAt: item.createdAt,
-    iconUrl: item.iconUrl,
+    ...(item.createdAt !== undefined ? { updatedAt: item.createdAt } : {}),
+    ...(item.iconUrl !== undefined ? { iconUrl: item.iconUrl } : {}),
     hasRequiredSecrets: false
   }
 }
@@ -360,23 +363,30 @@ export function parseSmitheryDetail(detail: SmitheryDetailResponse): CatalogServ
 
   const conns = detail.connections ?? []
   conns.forEach((conn, idx) => {
+    const isRemoteConn =
+      conn.type === 'http' ||
+      conn.type === 'sse' ||
+      Boolean(conn.deploymentUrl) ||
+      (!conn.command && Boolean(detail.deploymentUrl))
+    const isStdioConn = conn.type === 'stdio' || (!isRemoteConn && Boolean(conn.command))
     const fields: McpFieldDescriptor[] = []
     const requiredSet = new Set(conn.configSchema?.required ?? [])
     const props = conn.configSchema?.properties ?? {}
     for (const [key, prop] of Object.entries(props)) {
       const envKey = sanitizeEnvVarName(key)
+      const desc = prop.description || prop.title
       fields.push({
-        target: conn.type === 'stdio' ? 'env' : 'header',
-        key: conn.type === 'stdio' ? envKey : key,
-        description: prop.description || prop.title,
+        target: isStdioConn ? 'env' : 'header',
+        key: isStdioConn ? envKey : key,
+        ...(desc !== undefined ? { description: desc } : {}),
         required: requiredSet.has(key),
         isSecret: isLikelySecretKey(key) || isLikelySecretKey(prop.title || ''),
-        defaultValue: prop.default !== undefined ? String(prop.default) : undefined,
+        ...(prop.default !== undefined ? { defaultValue: String(prop.default) } : {}),
         suggestedEnvVar: envKey
       })
     }
 
-    if (conn.type === 'http' || conn.type === 'sse' || conn.deploymentUrl || detail.deploymentUrl) {
+    if (isRemoteConn) {
       const url = conn.deploymentUrl || detail.deploymentUrl || ''
       if (!url) return
       const transport: TransportKind = conn.type === 'sse' ? 'sse' : 'http'
@@ -428,11 +438,11 @@ export function parseSmitheryDetail(detail: SmitheryDetailResponse): CatalogServ
     trust: {
       namespace: ns,
       isReverseDnsNamespace: ns.includes('.'),
-      websiteUrl: detail.homepage,
+      ...(detail.homepage !== undefined ? { websiteUrl: detail.homepage } : {}),
       verifiedOnSmithery: Boolean(detail.verified),
-      useCount: typeof detail.useCount === 'number' ? detail.useCount : undefined
+      ...(typeof detail.useCount === 'number' ? { useCount: detail.useCount } : {})
     },
-    iconUrl: detail.iconUrl,
+    ...(detail.iconUrl !== undefined ? { iconUrl: detail.iconUrl } : {}),
     hasRequiredSecrets,
     transports
   }
@@ -601,7 +611,8 @@ export class RegistryClient {
     const sort = input.sort ?? 'relevance'
     const limit = Math.min(Math.max(input.limit ?? 20, 1), 50)
     const warnings: string[] = []
-    const items: CatalogServerSummary[] = []
+    let officialItems: CatalogServerSummary[] = []
+    let smitheryItems: CatalogServerSummary[] = []
     let nextCursor: string | undefined
     let nextPage: number | undefined
 
@@ -617,7 +628,7 @@ export class RegistryClient {
       tasks.push(
         this.searchOfficial({ query: input.query, limit, cursor: input.cursor })
           .then((res) => {
-            items.push(...res.items)
+            officialItems = res.items
             nextCursor = res.nextCursor
           })
           .catch((err) => {
@@ -630,7 +641,7 @@ export class RegistryClient {
       tasks.push(
         this.searchSmithery({ query: input.query, page: input.page ?? 1, limit })
           .then((res) => {
-            items.push(...res.items)
+            smitheryItems = res.items
             nextPage = res.nextPage
           })
           .catch((err) => {
@@ -640,6 +651,7 @@ export class RegistryClient {
     }
 
     await Promise.all(tasks)
+    const items = [...officialItems, ...smitheryItems]
 
     return {
       items: sortItems(items, sort),

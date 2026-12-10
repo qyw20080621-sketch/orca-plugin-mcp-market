@@ -331,14 +331,138 @@ test('handles search, serverDetails, overwrite on manual entries, uninstall refu
     assert.ok(dshAfter.includes('command: new-cmd'))
     assert.ok(!dshAfter.includes('command: old-cmd'))
 
-    // search & serverDetails 通过 worker RPC 正常返回
+    // search & serverDetails 通过 worker RPC 正常返回，且严格符合 JsonValue（不含值为 undefined 的属性）
+    const assertStrictJson = (val: unknown, at = 'root'): void => {
+      assert.notEqual(val, undefined, `unexpected undefined at ${at}`)
+      if (Array.isArray(val)) {
+        val.forEach((el, i) => assertStrictJson(el, `${at}[${i}]`))
+      } else if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          assert.notEqual(v, undefined, `unexpected undefined property at ${at}.${k}`)
+          assertStrictJson(v, `${at}.${k}`)
+        }
+      }
+    }
     const searchOut = await worker.request('mcp.search', { query: 'srv', source: 'official-registry' })
     assert.equal(searchOut.items.length, 1)
+    assertStrictJson(searchOut, 'mcp.search')
     const detailOut = await worker.request('mcp.serverDetails', {
       source: 'official-registry',
       sourceId: 'com.test/srv'
     })
     assert.equal(detailOut.transports[0].spec.command, 'npx')
+    assertStrictJson(detailOut, 'mcp.serverDetails')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  })
+})
+
+test('rejects dangerous server names, invalid agents/URLs, and handles OpenCode SSE + literal secrets without false drift', async () => {
+  await withTmpDir(async (home) => {
+    const opencodePath = path.join(home, '.config', 'opencode', 'opencode.json')
+    await fs.mkdir(path.dirname(opencodePath), { recursive: true })
+    await fs.writeFile(opencodePath, JSON.stringify({ mcp: {} }, null, 2) + '\n', 'utf8')
+
+    const host = mockHost()
+    const worker = await mountWorker({ default: createActivate({ homeDir: home }) }, { host })
+
+    // 1. 注入与非法名称拦截
+    const badNames = [
+      '../escape',
+      'dir/name',
+      'dir\\name',
+      'bad"quote',
+      "bad'quote",
+      'bad[bracket]',
+      'line1\nline2',
+      'yaml: #inject',
+      '__proto__',
+      'constructor'
+    ]
+    for (const bad of badNames) {
+      await assert.rejects(
+        () =>
+          worker.request('mcp.planInstall', {
+            serverName: bad,
+            source: 'manual',
+            sourceId: 'manual',
+            spec: { transport: 'stdio', command: 'npx' },
+            targetAgents: ['opencode']
+          }),
+        /serverName/
+      )
+    }
+
+    // 非法 URL 协议拦截
+    await assert.rejects(
+      () =>
+        worker.request('mcp.planInstall', {
+          serverName: 'bad-url',
+          source: 'manual',
+          sourceId: 'manual',
+          spec: { transport: 'http', url: 'javascript:alert(1)' },
+          targetAgents: ['opencode']
+        }),
+      /http\/https/
+    )
+
+    // 2. OpenCode SSE + literal 密钥 + URL 密码脱敏：绝不误报漂移，卸载无需 force
+    const literalToken = 'sk-opencode-sse-literal-secret-777'
+    const urlPassword = 'url-basic-auth-secret-555'
+    const installOut = await worker.request('mcp.install', {
+      serverName: 'sse-remote.demo',
+      source: 'manual',
+      sourceId: 'manual',
+      spec: {
+        transport: 'sse',
+        url: `https://user:${urlPassword}@mcp.example.com/sse?token=query-secret-111`
+      },
+      secrets: [
+        { target: 'header', key: 'Authorization', mode: 'literal', value: literalToken, valueTemplate: 'Bearer {value}' },
+        { target: 'header', key: 'X-Auth-Ref', mode: 'envRef', value: 'MY_REF_TOKEN', valueTemplate: 'Token {value}' }
+      ],
+      targetAgents: ['opencode']
+    })
+    assert.equal(installOut.results[0].status, 'installed')
+
+    // 台账不得包含明文密钥或 URL 密码
+    const storageDump = JSON.stringify(host.data().storage)
+    assert.ok(!storageDump.includes(literalToken), 'ledger must not store literal header token')
+    assert.ok(!storageDump.includes(urlPassword), 'ledger must not store URL basic auth password')
+    assert.ok(!storageDump.includes('query-secret-111'), 'ledger must not store URL query secret')
+
+    // listInstalled 不得误报 mcp-market-modified，且返回脱敏数据（envRef 保留）
+    const listed = await worker.request('mcp.listInstalled')
+    const ocEntry = listed.agents
+      .find((a) => a.agentId === 'opencode')!
+      .entries.find((e) => e.name === 'sse-remote.demo')!
+    assert.equal(ocEntry.ownership, 'mcp-market', 'OpenCode SSE install must NOT trigger false drift')
+    assert.equal(ocEntry.hasSecrets, true)
+    assert.equal(ocEntry.config.headers?.Authorization, REDACTED_MARKER)
+    assert.equal(ocEntry.config.headers?.['X-Auth-Ref'], 'Token ${MY_REF_TOKEN}')
+    assert.ok(!ocEntry.config.url?.includes(urlPassword))
+    assert.ok(!ocEntry.config.url?.includes('query-secret-111'))
+
+    // 非法 renameTo 应返回 blocked 而不是绕过校验
+    const badRenamePlan = await worker.request('mcp.planInstall', {
+      serverName: 'sse-remote.demo',
+      source: 'manual',
+      sourceId: 'manual',
+      spec: { transport: 'http', url: 'https://mcp.example.com/v2' },
+      targetAgents: ['opencode'],
+      conflictPolicy: 'rename',
+      renameTo: '../evil-rename'
+    })
+    assert.equal(badRenamePlan.hasBlocked, true)
+    assert.equal(badRenamePlan.items[0].action, 'blocked')
+
+    // 常规卸载（无 force）必须成功
+    const unOut = await worker.request('mcp.uninstall', {
+      agentId: 'opencode',
+      serverName: 'sse-remote.demo'
+    })
+    assert.equal(unOut.removed, true)
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

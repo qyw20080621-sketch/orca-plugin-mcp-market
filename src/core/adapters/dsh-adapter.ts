@@ -180,17 +180,19 @@ function parseDshItems(raw: string): { items: ParsedDshItem[]; parseError?: stri
 
 /**
  * 在不动其余任何节点的前提下，按行范围移除单个未带围栏的 DSH 列表条目。
+ * 注意：yaml 库的 node.range[2] 通常已包含末尾的换行符，需避免吞掉下一兄弟节点的行。
  */
 function spliceOutYamlRange(raw: string, range: [number, number]): string {
   const { eol, trailingNewline } = detectTextFormat(raw)
   let lineStart = raw.lastIndexOf('\n', Math.max(0, range[0] - 1))
   lineStart = lineStart === -1 ? 0 : lineStart + 1
 
-  let lineEnd = raw.indexOf('\n', range[1])
-  if (lineEnd === -1) {
-    lineEnd = raw.length
+  let lineEnd: number
+  if (range[1] > lineStart && raw[range[1] - 1] === '\n') {
+    lineEnd = range[1]
   } else {
-    lineEnd += 1
+    const nl = raw.indexOf('\n', range[1])
+    lineEnd = nl === -1 ? raw.length : nl + 1
   }
 
   const next = raw.slice(0, lineStart) + raw.slice(lineEnd)
@@ -302,6 +304,13 @@ export class DshMcpAdapter implements AgentAdapter {
     const yamlBody = serializeDshInsertBlock(entryId, serverName, spec)
     const next = upsertMcpMarketFence(working, serverName, yamlBody)
 
+    if (next.trim() !== '') {
+      const verify = parseDshItems(next)
+      if (verify.parseError) {
+        throw new Error(`写入前 YAML 自检失败，已中止写入以保护原文件: ${verify.parseError}`)
+      }
+    }
+
     await atomicWriteFile(configPath, next, {
       existedBefore: exists,
       previousContent: content
@@ -325,6 +334,12 @@ export class DshMcpAdapter implements AgentAdapter {
 
     const fenceResult = removeMcpMarketFence(content, serverName)
     if (fenceResult.removed) {
+      if (fenceResult.updated.trim() !== '') {
+        const verify = parseDshItems(fenceResult.updated)
+        if (verify.parseError) {
+          throw new Error(`卸载前 YAML 自检失败，已中止写入以保护原文件: ${verify.parseError}`)
+        }
+      }
       await atomicWriteFile(configPath, fenceResult.updated, {
         existedBefore: exists,
         previousContent: content
@@ -341,6 +356,12 @@ export class DshMcpAdapter implements AgentAdapter {
     if (!rangeToRemove) return false
 
     const next = spliceOutYamlRange(content, rangeToRemove)
+    if (next.trim() !== '') {
+      const verify = parseDshItems(next)
+      if (verify.parseError) {
+        throw new Error(`卸载前 YAML 自检失败，已中止写入以保护原文件: ${verify.parseError}`)
+      }
+    }
     await atomicWriteFile(configPath, next, {
       existedBefore: exists,
       previousContent: content

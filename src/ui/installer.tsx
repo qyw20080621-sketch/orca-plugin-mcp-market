@@ -136,10 +136,10 @@ function manualSection(t: Translate, draft: InstallerDraft): OrcaNode {
             value={manual.command}
             disabled={draft.installing}
             onChange={(value) => {
-              patchManual({ command: value })
+              patchManual({ command: value }, true)
             }}
-            onSubmit={() => {
-              replanNow(draft)
+            onSubmit={(value) => {
+              patchManual({ command: value }, true)
             }}
           />
           <Textarea
@@ -149,7 +149,7 @@ function manualSection(t: Translate, draft: InstallerDraft): OrcaNode {
             value={manual.args}
             disabled={draft.installing}
             onChange={(value) => {
-              patchManual({ args: value })
+              patchManual({ args: value }, true)
             }}
           />
         </Stack>
@@ -160,10 +160,10 @@ function manualSection(t: Translate, draft: InstallerDraft): OrcaNode {
           value={manual.url}
           disabled={draft.installing}
           onChange={(value) => {
-            patchManual({ url: value })
+            patchManual({ url: value }, true)
           }}
-          onSubmit={() => {
-            replanNow(draft)
+          onSubmit={(value) => {
+            patchManual({ url: value }, true)
           }}
         />
       )}
@@ -235,10 +235,10 @@ function policySection(t: Translate, draft: InstallerDraft): OrcaNode {
           value={draft.renameTo}
           disabled={draft.installing}
           onChange={(value) => {
-            updateDraft(draft, { renameTo: value })
+            updateDraft(draft, { renameTo: value }, { replan: true })
           }}
-          onSubmit={() => {
-            replanNow(draft)
+          onSubmit={(value) => {
+            updateDraft(draft, { renameTo: value }, { replan: true })
           }}
         />
       ) : null}
@@ -393,8 +393,8 @@ export function InstallerDrawer(): OrcaNode {
           onChange={(value) => {
             updateDraft(draft, { serverName: value }, { replan: true })
           }}
-          onSubmit={() => {
-            replanNow(draft)
+          onSubmit={(value) => {
+            updateDraft(draft, { serverName: value }, { replan: true })
           }}
         />
 
@@ -444,7 +444,7 @@ export function InstallerDrawer(): OrcaNode {
             <Button
               tone="accent"
               icon="download"
-              disabled={draft.installing || draft.planning || Boolean(draft.plan?.hasBlocked)}
+              disabled={draft.installing || draft.planning || draft.loadingDetails || Boolean(draft.plan?.hasBlocked)}
               onPress={() => void submitInstall(draft)}
             >
               {draft.installing ? t('安装中…', 'Installing…') : t('确认安装', 'Install')}

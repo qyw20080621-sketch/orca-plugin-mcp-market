@@ -69,6 +69,14 @@ function postChanged(
   })
 }
 
+/**
+ * Orca Worker IPC 要求返回值严格符合 JsonValue（对象不能包含值为 undefined 的属性）。
+ * 在所有 handler 出口统一递归剥离 undefined 属性，确保实机桥接永不报 non-JSON value。
+ */
+function toStrictJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 export function createActivate(overrides: Partial<EngineOptions> = {}): (orca: OrcaWorkerApi) => void {
   return function activate(orca: OrcaWorkerApi): void {
     const engine = new McpMarketEngine({
@@ -77,21 +85,21 @@ export function createActivate(overrides: Partial<EngineOptions> = {}): (orca: O
       ...overrides
     })
 
-    orca.panels.handle('mcp.listInstalled', async () => engine.listInstalled())
+    orca.panels.handle('mcp.listInstalled', async () => toStrictJson(await engine.listInstalled()))
 
-    orca.panels.handle('mcp.search', async (input) => engine.search(input ?? {}))
+    orca.panels.handle('mcp.search', async (input) => toStrictJson(await engine.search(input ?? {})))
 
     orca.panels.handle('mcp.serverDetails', async (input) => {
       if (!input || !input.source || !input.sourceId) {
         throw new EngineError('invalid_params', '需要提供 source 与 sourceId')
       }
-      return engine.getServerDetails(input.source, input.sourceId)
+      return toStrictJson(await engine.getServerDetails(input.source, input.sourceId))
     })
 
-    orca.panels.handle('mcp.planInstall', async (input) => engine.planInstall(input))
+    orca.panels.handle('mcp.planInstall', async (input) => toStrictJson(await engine.planInstall(input)))
 
     orca.panels.handle('mcp.install', async (input) => {
-      const result = await engine.install(input)
+      const result = toStrictJson(await engine.install(input))
       if (result.requiresRestartAgents.length > 0) {
         postChanged(orca, 'install', result.requiresRestartAgents, result.requiresRestartAgents)
       }
@@ -99,37 +107,39 @@ export function createActivate(overrides: Partial<EngineOptions> = {}): (orca: O
     })
 
     orca.panels.handle('mcp.uninstall', async (input) => {
-      const result = await engine.uninstall(input)
+      const result = toStrictJson(await engine.uninstall(input))
       if (result.removed) {
         postChanged(orca, 'uninstall', [result.agentId], result.requiresRestartAgents)
       }
       return result
     })
 
-    orca.panels.handle('mcp.checkUpdates', async (input) => engine.checkUpdates(input ?? {}))
+    orca.panels.handle('mcp.checkUpdates', async (input) =>
+      toStrictJson(await engine.checkUpdates(input ?? {}))
+    )
 
     orca.panels.handle('mcp.applyUpdate', async (input) => {
-      const result = await engine.applyUpdate(input)
+      const result = toStrictJson(await engine.applyUpdate(input))
       if (result.updated) {
         postChanged(orca, 'update', [result.agentId], result.requiresRestartAgents)
       }
       return result
     })
 
-    orca.panels.handle('mcp.listBackups', async () => engine.listBackups())
+    orca.panels.handle('mcp.listBackups', async () => toStrictJson(await engine.listBackups()))
 
     orca.panels.handle('mcp.restoreBackup', async (input) => {
-      const result = await engine.restoreBackup(input.backupId)
+      const result = toStrictJson(await engine.restoreBackup(input.backupId))
       if (result.restored) {
         postChanged(orca, 'restore', [result.agentId], result.requiresRestartAgents)
       }
       return result
     })
 
-    orca.panels.handle('mcp.getSettings', async () => engine.getSettings())
+    orca.panels.handle('mcp.getSettings', async () => toStrictJson(await engine.getSettings()))
 
     orca.panels.handle('mcp.updateSettings', async (input) => {
-      const next = await engine.updateSettings(input ?? {})
+      const next = toStrictJson(await engine.updateSettings(input ?? {}))
       postChanged(orca, 'settings', [], [])
       return next
     })

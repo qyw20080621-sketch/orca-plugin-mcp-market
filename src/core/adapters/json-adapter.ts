@@ -304,7 +304,9 @@ export class JsonMcpAdapter implements AgentAdapter {
       ? { ...existingContainer }
       : {}
 
-    const prevEntry = container[serverName]
+    const prevEntry = Object.prototype.hasOwnProperty.call(container, serverName)
+      ? container[serverName]
+      : undefined
     if (isPlainObject(prevEntry) && isEntryOrcaManaged(prevEntry)) {
       throw new Error(`条目 "${serverName}" 属于 Orca 托管配置，禁止修改`)
     }
@@ -336,7 +338,9 @@ export class JsonMcpAdapter implements AgentAdapter {
     if (!isPlainObject(root)) return false
 
     const container = root[this.dialect.containerKey]
-    if (!isPlainObject(container) || !(serverName in container)) return false
+    if (!isPlainObject(container) || !Object.prototype.hasOwnProperty.call(container, serverName)) {
+      return false
+    }
 
     const prevEntry = container[serverName]
     if (isPlainObject(prevEntry) && isEntryOrcaManaged(prevEntry)) {

@@ -93,7 +93,20 @@ export function renderSecretFields(params: {
                 ]}
                 disabled={params.disabled}
                 onChange={(value) => {
-                  change({ mode: value as McpSecretFieldMode })
+                  const nextMode = value as McpSecretFieldMode
+                  const suggested = field.suggestedEnvVar ?? envVarName(field.key)
+                  if (nextMode === 'envRef') {
+                    // 切回 envRef 时绝不把之前输入的明文密钥留在明文输入框里
+                    change({ mode: nextMode, value: suggested })
+                  } else {
+                    // 切到 literal 时清空自动填入的环境变量名，防止误将变量名当作密钥写入
+                    const trimmed = draft.value.trim().replace(/^\$\{/, '').replace(/\}$/, '')
+                    const nextVal =
+                      trimmed === suggested || trimmed === envVarName(field.key)
+                        ? (field.isSecret ? '' : (field.defaultValue ?? ''))
+                        : draft.value
+                    change({ mode: nextMode, value: nextVal })
+                  }
                 }}
               />
               <Input
@@ -217,7 +230,15 @@ export function renderPairEditor(params: {
                   ]}
                   disabled={params.disabled}
                   onChange={(value) => {
-                    replace(index, { mode: value as McpSecretFieldMode })
+                    const nextMode = value as McpSecretFieldMode
+                    const suggested = pair.key.trim() ? envVarName(pair.key) : ''
+                    if (nextMode === 'envRef') {
+                      replace(index, { mode: nextMode, value: suggested })
+                    } else {
+                      const trimmed = pair.value.trim().replace(/^\$\{/, '').replace(/\}$/, '')
+                      const nextVal = trimmed && trimmed === suggested ? '' : pair.value
+                      replace(index, { mode: nextMode, value: nextVal })
+                    }
                   }}
                 />
                 <IconButton

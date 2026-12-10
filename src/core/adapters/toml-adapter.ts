@@ -2,6 +2,7 @@ import { parse as parseToml, stringify as stringifyToml } from '../../vendor/smo
 import type { AgentId, McpServerConfigSpec } from '../../protocol.ts'
 import {
   atomicWriteFile,
+  buildFenceName,
   detectTextFormat,
   findFencedBlocks,
   findOrcaBlocks,
@@ -52,13 +53,61 @@ function parseTomlHeaderSegments(headerBody: string): string[] {
   return segments
 }
 
+/**
+ * 引号感知的 TOML 表头行识别，支持 `[mcp_servers."name[1]"] # comment` 与 `[[array]]`。
+ */
+function matchTomlTableHeader(line: string): { isArray: boolean; body: string } | null {
+  const trimmed = line.trimStart()
+  if (!trimmed.startsWith('[')) return null
+  const isArray = trimmed.startsWith('[[')
+  const openLen = isArray ? 2 : 1
+  let i = openLen
+  let quote: '"' | "'" | null = null
+  let closeIdx = -1
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i]
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === quote) quote = null
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      i++
+      continue
+    }
+    if (ch === ']') {
+      if (isArray) {
+        if (trimmed[i + 1] === ']') {
+          closeIdx = i
+          break
+        }
+        return null
+      }
+      closeIdx = i
+      break
+    }
+    i++
+  }
+
+  if (closeIdx === -1) return null
+  const tail = trimmed.slice(closeIdx + openLen).trim()
+  if (tail.length > 0 && !tail.startsWith('#')) return null
+  return { isArray, body: trimmed.slice(openLen, closeIdx) }
+}
+
 function extractNamesInTomlBlocks(blocks: { innerText: string }[]): Set<string> {
   const names = new Set<string>()
   for (const block of blocks) {
     for (const line of block.innerText.split(/\r?\n/)) {
-      const m = /^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(line)
-      if (!m) continue
-      const segs = parseTomlHeaderSegments(m[1])
+      const header = matchTomlTableHeader(line)
+      if (!header || header.isArray) continue
+      const segs = parseTomlHeaderSegments(header.body)
       if (segs[0] === 'mcp_servers' && segs[1]) {
         names.add(segs[1])
       }
@@ -79,21 +128,17 @@ function removeTomlServerSections(raw: string, serverName: string): { updated: s
   let removed = false
 
   for (const line of lines) {
-    const headerMatch = /^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(line)
-    if (headerMatch) {
-      const segs = parseTomlHeaderSegments(headerMatch[1])
-      if (segs[0] === 'mcp_servers' && segs[1] === serverName) {
-        skipping = true
-        removed = true
-        continue
+    const header = matchTomlTableHeader(line)
+    if (header) {
+      if (!header.isArray) {
+        const segs = parseTomlHeaderSegments(header.body)
+        if (segs[0] === 'mcp_servers' && segs[1] === serverName) {
+          skipping = true
+          removed = true
+          continue
+        }
       }
       skipping = false
-    } else {
-      // 兼容 `[` 后 `[[array_of_tables]]`
-      const arrayHeaderMatch = /^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$/.exec(line)
-      if (arrayHeaderMatch) {
-        skipping = false
-      }
     }
 
     if (!skipping) {
@@ -234,13 +279,22 @@ export class TomlMcpAdapter implements AgentAdapter {
     }
 
     let working = content
-    const hasMarketFence = findFencedBlocks(working, 'MCP-MARKET').some((b) => b.tag === serverName)
+    const fenceTag = buildFenceName(serverName)
+    const hasMarketFence = findFencedBlocks(working, 'MCP-MARKET').some((b) => b.tag === fenceTag)
     if (options?.replaceExisting && !hasMarketFence) {
       working = removeTomlServerSections(working, serverName).updated
     }
 
     const body = serializeTomlServerBlock(serverName, spec)
     const next = upsertMcpMarketFence(working, serverName, body)
+
+    if (next.trim() !== '') {
+      try {
+        parseToml(next)
+      } catch (err) {
+        throw new Error(`写入前 TOML 自检失败，已中止写入以保护原文件: ${(err as Error).message}`)
+      }
+    }
 
     await atomicWriteFile(configPath, next, {
       existedBefore: exists,
@@ -269,6 +323,14 @@ export class TomlMcpAdapter implements AgentAdapter {
     }
 
     if (!removed) return false
+
+    if (next.trim() !== '') {
+      try {
+        parseToml(next)
+      } catch (err) {
+        throw new Error(`卸载前 TOML 自检失败，已中止写入以保护原文件: ${(err as Error).message}`)
+      }
+    }
 
     await atomicWriteFile(configPath, next, {
       existedBefore: exists,

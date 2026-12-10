@@ -566,3 +566,62 @@ test('P2 bridge section exports a global JSON snippet without refusals', async (
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('secret write-mode switch clears env var name on literal and never leaks literal into envRef', async () => {
+  const { host, calls } = makeHost()
+  const view = await mount(panel, { host })
+  await view.select({ role: 'tablist' }, 'discover')
+  await view.press(button(view, 'Install / configure'))
+
+  // 默认 envRef 值为 GITHUB_TOKEN
+  assert.equal(view.valueOf({ label: 'Write mode' }), 'envRef')
+  assert.equal(view.valueOf({ label: 'Env var name' }), 'GITHUB_TOKEN')
+
+  // 切到 literal 时，自动清空变量名，避免误将 GITHUB_TOKEN 当密钥写入
+  await view.select({ label: 'Write mode' }, 'literal')
+  assert.equal(view.valueOf({ label: 'Value' }), '')
+
+  // 填入明文密钥后再切回 envRef，明文密钥不得残留于明文输入框
+  await view.type({ label: 'Value' }, 'ghp_super_secret_token')
+  await view.select({ label: 'Write mode' }, 'envRef')
+  assert.equal(view.valueOf({ label: 'Env var name' }), 'GITHUB_TOKEN')
+
+  // rename 输入框修改时立即触发 planInstall 重算，无需按回车
+  await view.select({ label: 'Conflict policy' }, 'rename')
+  await view.type({ label: 'New name (optional)' }, 'github-custom')
+  await view.settled()
+  assert.equal((lastInput(calls, 'mcp.planInstall') as InstallPayload).renameTo, 'github-custom')
+  assert.ok(view.find({ text: 'Will be written as github-custom' }))
+
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('uninstalling a server clears stale update markers and manual add plans without env vars', async () => {
+  const { host, calls } = makeHost()
+  const view = await mount(panel, { host })
+
+  // 先检查更新，出现 1 available 与 Update available
+  await view.press(button(view, 'Check updates'))
+  assert.ok(view.find({ text: '1 available' }))
+
+  // 卸载 codex::github 后，过期的更新提示应被清除
+  await view.press(button(view, 'Uninstall', 'codex::github'))
+  await view.press(button(view, 'Confirm uninstall'))
+  assert.equal(view.find({ text: '1 available' }), null)
+  assert.ok(view.find({ text: 'Up to date' }))
+
+  // 手动添加仅填名称与命令（不填 env）也自动触发 planInstall
+  await view.select({ role: 'tablist' }, 'discover')
+  const manuals = view.findAll({ type: 'Collapsible', label: 'Manual add' })
+  await view.toggle(manuals[0]!)
+  await view.press(button(view, 'Open manual add'))
+  await view.type({ label: 'Server name' }, 'bare-cli')
+  await view.type({ label: 'Command' }, 'uvx')
+  await view.settled()
+  assert.equal((lastInput(calls, 'mcp.planInstall') as InstallPayload).serverName, 'bare-cli')
+  assert.equal((lastInput(calls, 'mcp.planInstall') as InstallPayload).spec.command, 'uvx')
+
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

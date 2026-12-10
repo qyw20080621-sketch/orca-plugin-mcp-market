@@ -64,8 +64,37 @@ export async function readFileIfExists(filePath: string): Promise<{ exists: bool
   }
 }
 
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const RENAME_RETRY_DELAYS_MS = [20, 50, 100, 200]
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function renameWithWindowsRetry(srcPath: string, destPath: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(srcPath, destPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (
+        process.platform === 'win32' &&
+        code &&
+        RETRYABLE_RENAME_CODES.has(code) &&
+        attempt < RENAME_RETRY_DELAYS_MS.length
+      ) {
+        await sleepMs(RENAME_RETRY_DELAYS_MS[attempt])
+        continue
+      }
+      throw err
+    }
+  }
+}
+
 /**
- * 同目录临时文件 + 原子重命名写入，并在失败时尝试回滚到 previousContent（或删除新建文件）。
+ * 同目录临时文件 + 原子重命名写入（Windows 下对瞬态 EPERM/EACCES/EBUSY 有限次退避重试），
+ * 失败时自动清理临时文件并在目标已被破坏时尝试回滚。
  */
 export async function atomicWriteFile(
   filePath: string,
@@ -76,12 +105,14 @@ export async function atomicWriteFile(
   const base = path.basename(filePath)
   await fs.mkdir(dir, { recursive: true })
   const tmpPath = path.join(dir, `.${base}.tmp-${process.pid}-${randomUUID()}`)
+  let renamed = false
   try {
     await fs.writeFile(tmpPath, content, 'utf8')
-    await fs.rename(tmpPath, filePath)
+    await renameWithWindowsRetry(tmpPath, filePath)
+    renamed = true
   } catch (err) {
     await fs.rm(tmpPath, { force: true }).catch(() => {})
-    if (rollback) {
+    if (renamed && rollback) {
       try {
         if (rollback.existedBefore) {
           await fs.writeFile(filePath, rollback.previousContent, 'utf8')
