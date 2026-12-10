@@ -1,54 +1,59 @@
-// No build step: Orca strips the types and compiles the JSX when the panel loads.
-import {
-  atom,
-  Badge,
-  Button,
-  Heading,
-  plugin,
-  read,
-  Row,
-  set,
-  Stack,
-  Text,
-  update,
-  type PanelContext
-} from 'orca'
+// Stage 1 最小占位面板（完整 UI 将在 Stage 2 构建），仅用于验证前后端契约与类型检查。
+import { atom, Badge, Heading, List, ListItem, plugin, read, Row, set, Stack, Text, type PanelContext } from 'orca'
+import type { ListInstalledOutput } from './protocol.ts'
 
-/** What the worker last reported; null until it answers. */
-const total = atom<number | null>(null)
-/** A keyed atom: `persist: 'plugin'` keeps it across panel runs. */
-const step = atom('step', 1, { persist: 'plugin' })
+const installedState = atom<ListInstalledOutput | null>(null)
+const loadError = atom<string | null>(null)
 
-async function add(): Promise<void> {
-  // Typed by src/protocol.ts; starts the worker if it is not running.
-  const answer = await plugin.request('counter.add', { by: read(step) })
-  set(total, answer.total)
+async function refresh(): Promise<void> {
+  try {
+    const res = await plugin.request('mcp.listInstalled')
+    set(installedState, res)
+    set(loadError, null)
+  } catch (err) {
+    set(loadError, (err as Error).message)
+  }
 }
 
-/** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('counter.changed', (payload) => set(total, payload.total)))
-  void plugin.request('counter.get').then((answer) => set(total, answer.total))
+  ctx.subscriptions.push(
+    plugin.on('mcp.changed', () => {
+      void refresh()
+    })
+  )
+  void refresh()
 }
 
 export default function Panel() {
-  const value = read(total)
-  const by = read(step)
+  const data = read(installedState)
+  const err = read(loadError)
+
   return (
     <Stack gap="md">
-      <Row justify="between">
-        <Heading>Counter</Heading>
-        <Badge tone="accent">{value === null ? '-' : value}</Badge>
+      <Row justify="between" align="center">
+        <Heading>MCP Market</Heading>
+        <Badge tone="accent">{data ? data.totalInstalled : '-'}</Badge>
       </Row>
-      <Row gap="xs">
-        <Button onPress={add}>Add {by}</Button>
-        <Button variant="ghost" onPress={() => update(step, (n) => (n === 1 ? 10 : 1))}>
-          Step {by === 1 ? 10 : 1}
-        </Button>
-      </Row>
-      <Text muted size="xs">
-        src/worker.ts keeps the total in storage. Edit either file and save: Orca reloads it.
-      </Text>
+      {err ? (
+        <Text tone="danger" size="xs">
+          {err}
+        </Text>
+      ) : null}
+      {data ? (
+        <List label="Local Agents">
+          {data.agents.map((agent) => (
+            <ListItem
+              key={agent.agentId}
+              title={agent.displayName}
+              description={`${agent.entries.length} server(s)`}
+            />
+          ))}
+        </List>
+      ) : (
+        <Text muted size="xs">
+          Loading local MCP configurations...
+        </Text>
+      )}
     </Stack>
   )
 }
