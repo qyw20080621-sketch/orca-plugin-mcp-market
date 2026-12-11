@@ -93,6 +93,8 @@ export interface InstalledMcpEntry {
   version?: string | null
   installedAt?: number
   updatedAt?: number
+  /** 原始配置规范化后的 SHA-256 指纹（不暴露任何明文密钥），用于跨 Agent 比较配置是否一致 */
+  configFingerprint?: string
   /** DSH 等配置中保留的原始条目 id */
   originalId?: string
   disabled?: boolean
@@ -315,7 +317,7 @@ export interface BackupRecord {
   agentId: AgentId
   targetPath: string
   serverName: string
-  reason: 'install' | 'overwrite' | 'uninstall' | 'update' | 'restore'
+  reason: 'install' | 'overwrite' | 'uninstall' | 'update' | 'restore' | 'move' | 'sync'
   existedBefore: boolean
   createdAt: number
 }
@@ -349,7 +351,45 @@ export type McpMutationKind =
   | 'uninstall'
   | 'update'
   | 'restore'
+  | 'sync'
   | 'settings'
+
+export interface SyncInput {
+  fromAgentId: AgentId
+  serverName: string
+  targetAgents: AgentId[]
+  conflictPolicy?: ConflictPolicy
+  renameTo?: string
+  removeSource?: boolean
+  forceRemoveSource?: boolean
+}
+
+export interface SyncOutput {
+  results: InstallResultItem[]
+  sourceRemoved: boolean
+  sourceBackupId: string | null
+  sourceRemovalMessage: string | null
+  requiresRestartAgents: AgentId[]
+}
+
+export interface ExportGlobalJsonSelection {
+  agentId: AgentId
+  serverName: string
+}
+
+export interface ExportGlobalJsonInput {
+  selections: ExportGlobalJsonSelection[]
+  includeSecrets?: boolean
+}
+
+export interface ExportGlobalJsonOutput {
+  jsonText: string
+  serverCount: number
+  hasRedactedSecrets: boolean
+  redactedEnvVars: string[]
+  conflicts: string[]
+  warnings: string[]
+}
 
 export interface McpChangedEvent {
   kind: McpMutationKind
@@ -370,8 +410,12 @@ declare module 'orca' {
     'mcp.planInstall': { input: InstallPayload; output: PlanInstallOutput }
     /** 执行多 Agent 原子安装（自动备份、写入台账、返回需重启会话的 Agent 列表） */
     'mcp.install': { input: InstallPayload; output: InstallOutput }
-    /** 卸载指定 Agent 上由 MCP Market 管理的条目（发生哈希漂移需 force: true） */
+    /** 卸载指定 Agent 上的 MCP 条目（Orca 托管块始终禁止卸载；发生哈希漂移需 force: true） */
     'mcp.uninstall': { input: UninstallInput; output: UninstallOutput }
+    /** 将指定 Agent 的 MCP 条目同步（复制或迁移）到其他 Agent */
+    'mcp.sync': { input: SyncInput; output: SyncOutput }
+    /** 将选中的一个或多个 Agent 条目合并导出为标准全局 mcpServers JSON */
+    'mcp.exportGlobalJson': { input: ExportGlobalJsonInput; output: ExportGlobalJsonOutput }
     /** 检查台账记录的远程来源条目是否有新版本或配置变更 */
     'mcp.checkUpdates': { input: CheckUpdatesInput | undefined; output: CheckUpdatesOutput }
     /** 应用单个条目的更新（自动备份并更新台账） */

@@ -253,6 +253,22 @@ test('handles search, serverDetails, overwrite on manual entries, uninstall refu
         serverName: my-srv
         transport: stdio
         command: old-cmd
+- insert:
+    - id: manual-remove-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: manual-to-uninstall
+        transport: stdio
+        command: remove-me-cmd
+# BEGIN ORCA MCP SERVERS
+- insert:
+    - id: orca-dsh-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: orca-dsh-srv
+        transport: stdio
+        command: orca-cmd
+# END ORCA MCP SERVERS
 `
     await fs.writeFile(dshPath, initialDsh, 'utf8')
 
@@ -307,11 +323,21 @@ test('handles search, serverDetails, overwrite on manual entries, uninstall refu
     assert.equal(dshScan.parseError, undefined)
     assert.equal(dshScan.entries[0].ownership, 'manual')
 
-    // 尝试卸载手动条目应被拒绝
+    // 手动条目允许先备份后安全卸载；Orca 托管块仍严格拒绝卸载
     await assert.rejects(
-      () => worker.request('mcp.uninstall', { agentId: 'dsh', serverName: 'my-srv' }),
-      /手动配置/
+      () => worker.request('mcp.uninstall', { agentId: 'dsh', serverName: 'orca-dsh-srv' }),
+      /Orca 托管/
     )
+    const manualUninstall = await worker.request('mcp.uninstall', {
+      agentId: 'dsh',
+      serverName: 'manual-to-uninstall'
+    })
+    assert.equal(manualUninstall.removed, true)
+    assert.ok(manualUninstall.backupId)
+    const dshAfterManualRemove = await fs.readFile(dshPath, 'utf8')
+    assert.ok(!dshAfterManualRemove.includes('manual-to-uninstall'))
+    assert.ok(dshAfterManualRemove.includes('my-srv'))
+    assert.ok(dshAfterManualRemove.includes('orca-dsh-srv'))
 
     // overwrite 覆盖 DSH 手动条目应保留原 id 与 llm-pi-ai 块，同时损坏的 cursor 应被安全阻止
     const owRes = await worker.request('mcp.install', {
@@ -463,6 +489,89 @@ test('rejects dangerous server names, invalid agents/URLs, and handles OpenCode 
       serverName: 'sse-remote.demo'
     })
     assert.equal(unOut.removed, true)
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  })
+})
+
+test('handles mcp.sync and mcp.exportGlobalJson IPC with strict JSON, mcp.changed events, and zero secret leaks', async () => {
+  await withTmpDir(async (home) => {
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    await fs.mkdir(path.dirname(codexPath), { recursive: true })
+    const literalKey = 'sk-worker-sync-secret-4242'
+    await fs.writeFile(
+      codexPath,
+      `[mcp_servers.bridge-srv]
+command = "npx"
+args = ["-y", "@acme/bridge"]
+
+[mcp_servers.bridge-srv.env]
+API_KEY = "${literalKey}"
+`,
+      'utf8'
+    )
+
+    const host = mockHost()
+    const worker = await mountWorker({ default: createActivate({ homeDir: home }) }, { host })
+
+    const assertStrictJson = (val: unknown, at = 'root'): void => {
+      assert.notEqual(val, undefined, `unexpected undefined at ${at}`)
+      if (Array.isArray(val)) {
+        val.forEach((el, i) => assertStrictJson(el, `${at}[${i}]`))
+      } else if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          assert.notEqual(v, undefined, `unexpected undefined property at ${at}.${k}`)
+          assertStrictJson(v, `${at}.${k}`)
+        }
+      }
+    }
+
+    // 1. mcp.sync 迁移（removeSource: true）Codex -> Cursor & CodeBuddy
+    const syncOut = await worker.request('mcp.sync', {
+      fromAgentId: 'codex',
+      serverName: 'bridge-srv',
+      targetAgents: ['cursor', 'codebuddy'],
+      removeSource: true
+    })
+    assertStrictJson(syncOut, 'mcp.sync')
+    assert.equal(syncOut.sourceRemoved, true)
+    assert.ok(syncOut.sourceBackupId)
+    assert.deepEqual(syncOut.requiresRestartAgents, ['cursor', 'codebuddy', 'codex'])
+
+    const syncEvent = worker.posts.find((p) => p.event === 'mcp.changed' && (p.payload as { kind: string }).kind === 'sync')
+    assert.ok(syncEvent, 'mcp.sync must post mcp.changed with kind=sync')
+    assert.deepEqual((syncEvent.payload as { agents: string[] }).agents, ['cursor', 'codebuddy', 'codex'])
+
+    // 2. listInstalled 返回 configFingerprint 且脱敏字面密钥
+    const listed = await worker.request('mcp.listInstalled')
+    const cursorEntry = listed.agents.find((a) => a.agentId === 'cursor')!.entries.find((e) => e.name === 'bridge-srv')!
+    const cbEntry = listed.agents.find((a) => a.agentId === 'codebuddy')!.entries.find((e) => e.name === 'bridge-srv')!
+    assert.ok(cursorEntry.configFingerprint)
+    assert.equal(cursorEntry.configFingerprint, cbEntry.configFingerprint)
+    assert.equal(cursorEntry.config.env?.API_KEY, REDACTED_MARKER)
+
+    // 3. mcp.exportGlobalJson 默认脱敏为 ${API_KEY}，includeSecrets: true 保留原始值
+    const exportRedacted = await worker.request('mcp.exportGlobalJson', {
+      selections: [
+        { agentId: 'cursor', serverName: 'bridge-srv' },
+        { agentId: 'codebuddy', serverName: 'bridge-srv' }
+      ]
+    })
+    assertStrictJson(exportRedacted, 'mcp.exportGlobalJson(redacted)')
+    assert.equal(exportRedacted.serverCount, 1)
+    assert.equal(exportRedacted.hasRedactedSecrets, true)
+    assert.deepEqual(exportRedacted.redactedEnvVars, ['API_KEY'])
+    assert.ok(!exportRedacted.jsonText.includes(literalKey))
+    assert.ok(exportRedacted.jsonText.includes('${API_KEY}'))
+
+    const exportRaw = await worker.request('mcp.exportGlobalJson', {
+      selections: [{ agentId: 'cursor', serverName: 'bridge-srv' }],
+      includeSecrets: true
+    })
+    assertStrictJson(exportRaw, 'mcp.exportGlobalJson(raw)')
+    assert.equal(exportRaw.hasRedactedSecrets, false)
+    assert.ok(exportRaw.jsonText.includes(literalKey))
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

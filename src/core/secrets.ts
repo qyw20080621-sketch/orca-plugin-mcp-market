@@ -260,3 +260,162 @@ export function computeRedactedHash(
   const { redacted } = redactConfigSpec(spec, declaredSecrets)
   return createHash('sha256').update(canonicalizeConfig(redacted)).digest('hex')
 }
+
+export function computeConfigFingerprint(spec: McpServerConfigSpec): string {
+  return createHash('sha256').update(canonicalizeConfig(spec)).digest('hex')
+}
+
+export function inferSecretFields(spec: McpServerConfigSpec): SecretFieldMeta[] {
+  const fields: SecretFieldMeta[] = []
+  if (spec.env) {
+    for (const [key, value] of Object.entries(spec.env)) {
+      if (isLikelySecretKey(key)) {
+        fields.push({
+          target: 'env',
+          key,
+          mode: isEnvRefExpression(value) ? 'envRef' : 'literal'
+        })
+      }
+    }
+  }
+  if (spec.headers) {
+    for (const [key, value] of Object.entries(spec.headers)) {
+      if (isLikelySecretKey(key)) {
+        fields.push({
+          target: 'header',
+          key,
+          mode: isEnvRefExpression(value) ? 'envRef' : 'literal'
+        })
+      }
+    }
+  }
+  return fields
+}
+
+function redactUrlToEnvRefs(rawUrl: string): { url: string; redactedVars: string[] } {
+  try {
+    const parsed = new URL(rawUrl)
+    const replacements: { sentinel: string; placeholder: string }[] = []
+    const redactedVars: string[] = []
+    let hasLiteralRedaction = false
+    let seq = 0
+
+    if (parsed.password) {
+      const decodedPass = decodeURIComponent(parsed.password)
+      if (!isEnvRefExpression(decodedPass)) {
+        const varName = 'MCP_URL_PASSWORD'
+        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
+        parsed.password = sentinel
+        replacements.push({ sentinel, placeholder: `\${${varName}}` })
+        redactedVars.push(varName)
+        hasLiteralRedaction = true
+      } else {
+        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
+        parsed.password = sentinel
+        replacements.push({ sentinel, placeholder: decodedPass })
+      }
+    }
+
+    for (const [k, v] of Array.from(parsed.searchParams.entries())) {
+      if (!v) continue
+      if (SENSITIVE_QUERY_PARAM_RE.test(k) && !isEnvRefExpression(v)) {
+        const varName = sanitizeEnvVarName(k)
+        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
+        parsed.searchParams.set(k, sentinel)
+        replacements.push({ sentinel, placeholder: `\${${varName}}` })
+        redactedVars.push(varName)
+        hasLiteralRedaction = true
+      } else if (isEnvRefExpression(v)) {
+        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
+        parsed.searchParams.set(k, sentinel)
+        replacements.push({ sentinel, placeholder: v })
+      }
+    }
+
+    if (!hasLiteralRedaction) {
+      return { url: rawUrl, redactedVars: [] }
+    }
+
+    let serialized = parsed.toString()
+    for (const r of replacements) {
+      serialized = serialized.replace(r.sentinel, r.placeholder)
+    }
+    return { url: serialized, redactedVars }
+  } catch {
+    return { url: rawUrl, redactedVars: [] }
+  }
+}
+
+/**
+ * 将运行配置中的明文敏感值替换为 ${ENV_VAR} 占位符，供跨 Agent / 全局 JSON 导出使用。
+ * 已是 ${VAR} 形式的引用保持原样，不计入本次脱敏列表。
+ */
+export function redactSpecForGlobalExport(
+  spec: McpServerConfigSpec,
+  declaredSecrets?: readonly { target: 'env' | 'header'; key: string }[]
+): { spec: McpServerConfigSpec; redactedEnvVars: string[]; hasRedactedSecrets: boolean } {
+  const declaredEnv = new Set(
+    (declaredSecrets ?? []).filter((s) => s.target === 'env').map((s) => s.key)
+  )
+  const declaredHeader = new Set(
+    (declaredSecrets ?? []).filter((s) => s.target === 'header').map((s) => s.key.toLowerCase())
+  )
+  const redactedVars = new Set<string>()
+  let hasRedactedSecrets = false
+
+  const out: McpServerConfigSpec = {
+    transport: spec.transport
+  }
+
+  if (spec.command !== undefined) out.command = spec.command
+  if (spec.args && spec.args.length > 0) out.args = [...spec.args]
+
+  if (spec.env && Object.keys(spec.env).length > 0) {
+    const nextEnv: Record<string, string> = {}
+    for (const [k, v] of Object.entries(spec.env)) {
+      if ((declaredEnv.has(k) || isLikelySecretKey(k)) && v && !isEnvRefExpression(v)) {
+        const varName = sanitizeEnvVarName(k)
+        nextEnv[k] = /^Bearer\s+/i.test(v) ? `Bearer \${${varName}}` : `\${${varName}}`
+        redactedVars.add(varName)
+        hasRedactedSecrets = true
+      } else {
+        nextEnv[k] = v
+      }
+    }
+    out.env = nextEnv
+  }
+
+  if (spec.url !== undefined) {
+    const urlRes = redactUrlToEnvRefs(spec.url)
+    out.url = urlRes.url
+    if (urlRes.redactedVars.length > 0) {
+      hasRedactedSecrets = true
+      for (const v of urlRes.redactedVars) redactedVars.add(v)
+    }
+  }
+
+  if (spec.headers && Object.keys(spec.headers).length > 0) {
+    const nextHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(spec.headers)) {
+      if (
+        (declaredHeader.has(k.toLowerCase()) || isLikelySecretKey(k)) &&
+        v &&
+        !isEnvRefExpression(v)
+      ) {
+        const varName = sanitizeEnvVarName(k)
+        nextHeaders[k] = /^Bearer\s+/i.test(v) ? `Bearer \${${varName}}` : `\${${varName}}`
+        redactedVars.add(varName)
+        hasRedactedSecrets = true
+      } else {
+        nextHeaders[k] = v
+      }
+    }
+    out.headers = nextHeaders
+  }
+
+  return {
+    spec: out,
+    redactedEnvVars: Array.from(redactedVars),
+    hasRedactedSecrets
+  }
+}

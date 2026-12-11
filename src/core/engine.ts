@@ -11,6 +11,9 @@ import {
   type CheckUpdatesInput,
   type CheckUpdatesOutput,
   type ConflictKind,
+  type ConflictPolicy,
+  type ExportGlobalJsonInput,
+  type ExportGlobalJsonOutput,
   type InstallOutput,
   type InstallPayload,
   type InstallPlanItem,
@@ -25,6 +28,8 @@ import {
   type RestoreBackupOutput,
   type SearchInput,
   type SearchOutput,
+  type SyncInput,
+  type SyncOutput,
   type UninstallInput,
   type UninstallOutput,
   type UpdateCandidate,
@@ -40,14 +45,17 @@ import {
 } from './ledger.ts'
 import { RegistryClient } from './registry.ts'
 import {
+  computeConfigFingerprint,
   computeRedactedHash,
+  inferSecretFields,
   isReservedObjectKey,
   isValidServerName,
   REDACTED_MARKER,
   redactConfigSpec,
+  redactSpecForGlobalExport,
   resolveInstallSecrets
 } from './secrets.ts'
-import type { FetchLike, LedgerEntry, StorageLike } from './types.ts'
+import type { AdapterReadResult, AdapterServerRecord, FetchLike, LedgerEntry, StorageLike } from './types.ts'
 
 export class EngineError extends Error {
   readonly code: 'invalid_params' | 'conflict' | 'action_failed'
@@ -137,6 +145,162 @@ function mapOwnershipToConflict(ownership: ReturnType<typeof resolveRecordOwners
   if (ownership === 'orca') return 'orca-managed'
   if (ownership === 'mcp-market' || ownership === 'mcp-market-modified') return 'exists-managed'
   return 'exists-manual'
+}
+
+interface TargetConflictEvaluation {
+  conflict: ConflictKind
+  action: 'create' | 'overwrite' | 'rename' | 'skip' | 'blocked'
+  resolvedName: string
+  reason?: string
+  existing?: AdapterServerRecord
+}
+
+function evaluateTargetConflict(params: {
+  agentId: AgentId
+  requestedName: string
+  policy: ConflictPolicy
+  renameTo?: string
+  records: AdapterServerRecord[]
+  ledgerAll: Record<string, LedgerEntry>
+}): TargetConflictEvaluation {
+  const { agentId, requestedName, policy, renameTo, records, ledgerAll } = params
+  const existing = records.find((r) => r.name === requestedName)
+  if (!existing) {
+    if (!isValidServerName(requestedName)) {
+      return {
+        conflict: 'none',
+        action: 'blocked',
+        resolvedName: requestedName,
+        reason:
+          'serverName 仅允许字母/数字开头，后接字母/数字/点/下划线/连字符，且不能包含 ".."、路径分隔符、引号、方括号、换行或 YAML 元字符'
+      }
+    }
+    return {
+      conflict: 'none',
+      action: 'create',
+      resolvedName: requestedName
+    }
+  }
+
+  const entry = ledgerAll[`${agentId}::${requestedName}`]
+  const ownership = resolveRecordOwnership(existing, entry)
+  const conflict = mapOwnershipToConflict(ownership)
+
+  // Orca 托管块禁止任何形式的覆盖；只有 rename 到不冲突新名称才可绕开
+  if (conflict === 'orca-managed') {
+    if (policy === 'rename') {
+      const candidate = (renameTo ?? `${requestedName}-market`).trim()
+      const candidateTaken = records.some((r) => r.name === candidate)
+      if (!isValidServerName(candidate) || candidateTaken) {
+        return {
+          conflict,
+          action: 'blocked',
+          resolvedName: candidate || requestedName,
+          reason: `存在 Orca 托管冲突且重命名目标 "${candidate}" 不可用或名称不合法`,
+          existing
+        }
+      }
+      return {
+        conflict,
+        action: 'rename',
+        resolvedName: candidate,
+        reason: `避开 Orca 托管条目，重命名为 "${candidate}"`,
+        existing
+      }
+    }
+    return {
+      conflict,
+      action: 'blocked',
+      resolvedName: requestedName,
+      reason: '目标名称受 Orca 托管块保护，拒绝覆盖或修改',
+      existing
+    }
+  }
+
+  if (policy === 'skip') {
+    return {
+      conflict,
+      action: 'skip',
+      resolvedName: requestedName,
+      reason: conflict === 'exists-managed' ? '已由 MCP Market 安装（按策略跳过）' : '存在手动配置（按策略跳过）',
+      existing
+    }
+  }
+
+  if (policy === 'overwrite') {
+    if (!isValidServerName(requestedName)) {
+      return {
+        conflict,
+        action: 'blocked',
+        resolvedName: requestedName,
+        reason: `目标条目名称 "${requestedName}" 不合法，已阻止覆盖写入`,
+        existing
+      }
+    }
+    return {
+      conflict,
+      action: 'overwrite',
+      resolvedName: requestedName,
+      reason: '将先备份原文件后覆盖写入',
+      existing
+    }
+  }
+
+  // rename
+  const candidate = (renameTo ?? `${requestedName}-2`).trim()
+  const candidateConflict = records.find((r) => r.name === candidate)
+  if (!isValidServerName(candidate) || candidateConflict) {
+    return {
+      conflict,
+      action: 'blocked',
+      resolvedName: candidate || requestedName,
+      reason: `重命名目标 "${candidate}" 已存在或名称不合法`,
+      existing
+    }
+  }
+  return {
+    conflict,
+    action: 'rename',
+    resolvedName: candidate,
+    reason: `将安装为 "${candidate}"`,
+    existing
+  }
+}
+
+function toGlobalJsonServerEntry(spec: McpServerConfigSpec): Record<string, unknown> {
+  if (spec.transport === 'stdio') {
+    return {
+      command: spec.command ?? '',
+      ...(spec.args && spec.args.length > 0 ? { args: [...spec.args] } : {}),
+      ...(spec.env && Object.keys(spec.env).length > 0 ? { env: { ...spec.env } } : {})
+    }
+  }
+  return {
+    url: spec.url ?? '',
+    type: spec.transport,
+    ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: { ...spec.headers } } : {})
+  }
+}
+
+function canonicalizeGlobalJsonEntry(entry: Record<string, unknown>): string {
+  const sortMap = (m: unknown): Record<string, unknown> | undefined => {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return undefined
+    const entries = Object.entries(m as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined
+  }
+  const normalized: Record<string, unknown> = {}
+  if (typeof entry.command === 'string') {
+    normalized.command = entry.command
+    if (Array.isArray(entry.args) && entry.args.length > 0) normalized.args = entry.args
+    const env = sortMap(entry.env)
+    if (env) normalized.env = env
+  } else {
+    normalized.url = entry.url ?? ''
+    normalized.type = entry.type ?? 'http'
+    const headers = sortMap(entry.headers)
+    if (headers) normalized.headers = headers
+  }
+  return JSON.stringify(normalized)
 }
 
 function buildUpdateDiff(
@@ -245,6 +409,7 @@ export class McpMarketEngine {
           ownership,
           config: redacted,
           hasSecrets,
+          configFingerprint: computeConfigFingerprint(rec.spec),
           ...(entry ? {
             source: entry.source,
             sourceId: entry.sourceId,
@@ -363,130 +528,37 @@ export class McpMarketEngine {
         continue
       }
 
-      const existing = scan.records.find((r) => r.name === serverName)
-      if (!existing) {
-        items.push({
-          agentId,
-          configPath,
-          requestedName: serverName,
-          resolvedName: serverName,
-          conflict: 'none',
-          action: 'create',
-          before: null,
-          after: afterRedacted
-        })
-        continue
+      const decision = evaluateTargetConflict({
+        agentId,
+        requestedName: serverName,
+        policy,
+        renameTo: payload.renameTo,
+        records: scan.records,
+        ledgerAll
+      })
+
+      if (decision.conflict !== 'none') {
+        hasConflicts = true
+      }
+      if (decision.action === 'blocked') {
+        hasBlocked = true
       }
 
-      hasConflicts = true
-      const entry = ledgerAll[`${agentId}::${serverName}`]
-      const ownership = resolveRecordOwnership(existing, entry)
-      const conflict = mapOwnershipToConflict(ownership)
-      const { redacted: beforeRedacted } = redactConfigSpec(existing.spec, entry?.secretFields)
+      const before = decision.existing
+        ? redactConfigSpec(decision.existing.spec, ledgerAll[`${agentId}::${serverName}`]?.secretFields).redacted
+        : null
 
-      // Orca 托管块禁止任何形式的覆盖；只有 rename 到不冲突新名称才可绕开
-      if (conflict === 'orca-managed') {
-        if (policy === 'rename') {
-          const candidate = (payload.renameTo ?? `${serverName}-market`).trim()
-          const candidateTaken = scan.records.some((r) => r.name === candidate)
-          if (!isValidServerName(candidate) || candidateTaken) {
-            hasBlocked = true
-            items.push({
-              agentId,
-              configPath,
-              requestedName: serverName,
-              resolvedName: candidate || serverName,
-              conflict,
-              action: 'blocked',
-              reason: `存在 Orca 托管冲突且重命名目标 "${candidate}" 不可用或名称不合法`,
-              before: beforeRedacted,
-              after: afterRedacted
-            })
-          } else {
-            items.push({
-              agentId,
-              configPath,
-              requestedName: serverName,
-              resolvedName: candidate,
-              conflict,
-              action: 'rename',
-              reason: `避开 Orca 托管条目，重命名为 "${candidate}"`,
-              before: beforeRedacted,
-              after: afterRedacted
-            })
-          }
-        } else {
-          hasBlocked = true
-          items.push({
-            agentId,
-            configPath,
-            requestedName: serverName,
-            resolvedName: serverName,
-            conflict,
-            action: 'blocked',
-            reason: '目标名称受 Orca 托管块保护，拒绝覆盖或修改',
-            before: beforeRedacted,
-            after: afterRedacted
-          })
-        }
-        continue
-      }
-
-      if (policy === 'skip') {
-        items.push({
-          agentId,
-          configPath,
-          requestedName: serverName,
-          resolvedName: serverName,
-          conflict,
-          action: 'skip',
-          reason: conflict === 'exists-managed' ? '已由 MCP Market 安装（按策略跳过）' : '存在手动配置（按策略跳过）',
-          before: beforeRedacted,
-          after: afterRedacted
-        })
-      } else if (policy === 'overwrite') {
-        items.push({
-          agentId,
-          configPath,
-          requestedName: serverName,
-          resolvedName: serverName,
-          conflict,
-          action: 'overwrite',
-          reason: '将先备份原文件后覆盖写入',
-          before: beforeRedacted,
-          after: afterRedacted
-        })
-      } else {
-        // rename
-        const candidate = (payload.renameTo ?? `${serverName}-2`).trim()
-        const candidateConflict = scan.records.find((r) => r.name === candidate)
-        if (!isValidServerName(candidate) || candidateConflict) {
-          hasBlocked = true
-          items.push({
-            agentId,
-            configPath,
-            requestedName: serverName,
-            resolvedName: candidate || serverName,
-            conflict,
-            action: 'blocked',
-            reason: `重命名目标 "${candidate}" 已存在或名称不合法`,
-            before: beforeRedacted,
-            after: afterRedacted
-          })
-        } else {
-          items.push({
-            agentId,
-            configPath,
-            requestedName: serverName,
-            resolvedName: candidate,
-            conflict,
-            action: 'rename',
-            reason: `将安装为 "${candidate}"`,
-            before: beforeRedacted,
-            after: afterRedacted
-          })
-        }
-      }
+      items.push({
+        agentId,
+        configPath,
+        requestedName: serverName,
+        resolvedName: decision.resolvedName,
+        conflict: decision.conflict,
+        action: decision.action,
+        ...(decision.reason ? { reason: decision.reason } : {}),
+        before,
+        after: afterRedacted
+      })
     }
 
     return {
@@ -633,9 +705,6 @@ export class McpMarketEngine {
     if (ownership === 'orca') {
       throw new EngineError('conflict', `条目 "${input.serverName}" 属于 Orca 托管配置，禁止卸载`)
     }
-    if (ownership === 'manual') {
-      throw new EngineError('conflict', `条目 "${input.serverName}" 为手动配置（非 MCP Market 管理），已拒绝卸载`)
-    }
     if (ownership === 'mcp-market-modified' && !input.force) {
       throw new EngineError(
         'conflict',
@@ -667,6 +736,342 @@ export class McpMarketEngine {
       serverName: input.serverName,
       backupId: backup.id,
       requiresRestartAgents: removed ? [input.agentId] : []
+    }
+  }
+
+  async sync(input: SyncInput): Promise<SyncOutput> {
+    if (!input || typeof input !== 'object') {
+      throw new EngineError('invalid_params', '同步参数不能为空')
+    }
+    assertValidAgentId(input.fromAgentId)
+    if (typeof input.serverName !== 'string' || !input.serverName.trim() || /[\r\n\0]/.test(input.serverName)) {
+      throw new EngineError('invalid_params', '同步需要提供合法的 serverName')
+    }
+    if (!Array.isArray(input.targetAgents) || input.targetAgents.length === 0) {
+      throw new EngineError('invalid_params', '至少选择一个目标 Agent')
+    }
+    for (const agentId of input.targetAgents) {
+      assertValidAgentId(agentId)
+    }
+    const policy: ConflictPolicy = input.conflictPolicy ?? 'skip'
+    if (policy !== 'skip' && policy !== 'rename' && policy !== 'overwrite') {
+      throw new EngineError('invalid_params', `不支持的冲突策略: ${String(policy)}`)
+    }
+    if (input.renameTo !== undefined && typeof input.renameTo !== 'string') {
+      throw new EngineError('invalid_params', 'renameTo 必须为字符串')
+    }
+
+    const sourceAdapter = getAgentAdapter(input.fromAgentId)
+    const sourceConfigPath = sourceAdapter.resolveConfigPath(this.homeDir, this.pathOverrides)
+    const sourceScan = await sourceAdapter.read(sourceConfigPath)
+    if (sourceScan.parseError) {
+      throw new EngineError('action_failed', `来源配置文件解析失败: ${sourceScan.parseError}`)
+    }
+
+    const sourceRecord =
+      sourceScan.records.find((r) => r.name === input.serverName) ??
+      sourceScan.records.find((r) => r.name === input.serverName.trim())
+    if (!sourceRecord) {
+      throw new EngineError('invalid_params', `在 ${input.fromAgentId} 中未找到 MCP 条目 "${input.serverName}"`)
+    }
+
+    const sourceLedger = await this.ledger.get(input.fromAgentId, sourceRecord.name)
+    const sourceOwnership = resolveRecordOwnership(sourceRecord, sourceLedger)
+
+    if (input.removeSource === true) {
+      if (sourceOwnership === 'orca') {
+        throw new EngineError('conflict', `条目 "${sourceRecord.name}" 属于 Orca 托管配置，禁止迁移移除`)
+      }
+      if (sourceOwnership === 'mcp-market-modified' && !input.forceRemoveSource) {
+        throw new EngineError(
+          'conflict',
+          `条目 "${sourceRecord.name}" 已被外部修改（哈希漂移），如需在迁移后移除来源请传 forceRemoveSource: true`
+        )
+      }
+    }
+
+    const effectiveTargets = Array.from(new Set(input.targetAgents)).filter((id) => id !== input.fromAgentId)
+    if (effectiveTargets.length === 0) {
+      return {
+        results: [
+          {
+            agentId: input.fromAgentId,
+            serverName: sourceRecord.name,
+            status: 'skipped',
+            conflict: 'none',
+            error: '目标仅包含来源自身，已跳过'
+          }
+        ],
+        sourceRemoved: false,
+        sourceBackupId: null,
+        sourceRemovalMessage: input.removeSource ? '未向其他 Agent 写入，已保留原条目' : null,
+        requiresRestartAgents: []
+      }
+    }
+
+    const ledgerAll = await this.ledger.loadAll()
+    const secretFields = sourceLedger
+      ? sourceLedger.secretFields.map((s) => ({ ...s }))
+      : inferSecretFields(sourceRecord.spec)
+
+    const results: InstallResultItem[] = []
+    const requiresRestartAgents: AgentId[] = []
+
+    for (const targetAgentId of effectiveTargets) {
+      const targetAdapter = getAgentAdapter(targetAgentId)
+      const targetConfigPath = targetAdapter.resolveConfigPath(this.homeDir, this.pathOverrides)
+      const targetScan = await targetAdapter.read(targetConfigPath)
+
+      if (targetScan.parseError) {
+        results.push({
+          agentId: targetAgentId,
+          serverName: sourceRecord.name,
+          status: 'blocked',
+          conflict: 'none',
+          error: `目标文件解析失败，已阻止写入以防止数据损坏: ${targetScan.parseError}`
+        })
+        continue
+      }
+
+      const decision = evaluateTargetConflict({
+        agentId: targetAgentId,
+        requestedName: sourceRecord.name,
+        policy,
+        renameTo: input.renameTo,
+        records: targetScan.records,
+        ledgerAll
+      })
+
+      if (decision.action === 'skip') {
+        results.push({
+          agentId: targetAgentId,
+          serverName: decision.resolvedName,
+          status: 'skipped',
+          conflict: decision.conflict
+        })
+        continue
+      }
+
+      if (decision.action === 'blocked') {
+        results.push({
+          agentId: targetAgentId,
+          serverName: decision.resolvedName,
+          status: 'blocked',
+          conflict: decision.conflict,
+          error: decision.reason
+        })
+        continue
+      }
+
+      const prevFile = await readFileIfExists(targetConfigPath)
+      const existingTargetLedger = await this.ledger.get(targetAgentId, decision.resolvedName)
+      const backup = await this.backups.saveBackup({
+        agentId: targetAgentId,
+        targetPath: targetConfigPath,
+        serverName: decision.resolvedName,
+        reason: decision.action === 'overwrite' ? 'overwrite' : 'sync',
+        existedBefore: prevFile.exists,
+        previousContent: prevFile.content,
+        now: this.now()
+      })
+
+      try {
+        const writeMeta = await targetAdapter.upsert(targetConfigPath, decision.resolvedName, sourceRecord.spec, {
+          replaceExisting: decision.action === 'overwrite',
+          originalId:
+            decision.action === 'overwrite'
+              ? (decision.existing?.originalId ?? existingTargetLedger?.originalId)
+              : undefined
+        })
+
+        const postScan = await targetAdapter.read(targetConfigPath)
+        const writtenRec = postScan.records.find((r) => r.name === decision.resolvedName)
+        const now = this.now()
+        const entry = buildLedgerEntry({
+          agentId: targetAgentId,
+          serverName: decision.resolvedName,
+          installedSpec: sourceRecord.spec,
+          diskSpec: writtenRec?.spec ?? sourceRecord.spec,
+          secretFields,
+          source: sourceLedger ? sourceLedger.source : 'manual',
+          sourceId: sourceLedger ? sourceLedger.sourceId : sourceRecord.name,
+          version: sourceLedger ? sourceLedger.version : null,
+          targetPath: targetConfigPath,
+          originalId: writeMeta.originalId,
+          managedBlock: targetAdapter.format === 'toml' || targetAdapter.format === 'yaml',
+          installedAt: existingTargetLedger?.installedAt ?? now,
+          now
+        })
+        await this.ledger.put(entry)
+
+        requiresRestartAgents.push(targetAgentId)
+        results.push({
+          agentId: targetAgentId,
+          serverName: decision.resolvedName,
+          status: 'installed',
+          conflict: decision.conflict,
+          backupId: backup.id
+        })
+      } catch (err) {
+        results.push({
+          agentId: targetAgentId,
+          serverName: decision.resolvedName,
+          status: 'failed',
+          conflict: decision.conflict,
+          backupId: backup.id,
+          error: (err as Error).message
+        })
+      }
+    }
+
+    let sourceRemoved = false
+    let sourceBackupId: string | null = null
+    let sourceRemovalMessage: string | null = null
+
+    if (input.removeSource === true) {
+      const hasFailedOrBlocked = results.some((r) => r.status === 'failed' || r.status === 'blocked')
+      const hasInstalled = results.some((r) => r.status === 'installed')
+
+      if (hasFailedOrBlocked) {
+        sourceRemovalMessage = '部分目标 Agent 写入失败或被阻止，已保留来源条目'
+      } else if (!hasInstalled) {
+        sourceRemovalMessage = '没有目标 Agent 完成写入（均已跳过），已保留来源条目'
+      } else {
+        const prevSource = await readFileIfExists(sourceConfigPath)
+        const moveBackup = await this.backups.saveBackup({
+          agentId: input.fromAgentId,
+          targetPath: sourceConfigPath,
+          serverName: sourceRecord.name,
+          reason: 'move',
+          existedBefore: prevSource.exists,
+          previousContent: prevSource.content,
+          now: this.now()
+        })
+        const removed = await sourceAdapter.remove(sourceConfigPath, sourceRecord.name, {
+          originalId: sourceRecord.originalId ?? sourceLedger?.originalId
+        })
+        if (removed) {
+          await this.ledger.remove(input.fromAgentId, sourceRecord.name)
+          if (!requiresRestartAgents.includes(input.fromAgentId)) {
+            requiresRestartAgents.push(input.fromAgentId)
+          }
+          sourceRemoved = true
+          sourceBackupId = moveBackup.id
+        } else {
+          sourceBackupId = moveBackup.id
+          sourceRemovalMessage = '来源配置文件中已无该条目，未执行删除'
+        }
+      }
+    }
+
+    return {
+      results,
+      sourceRemoved,
+      sourceBackupId,
+      sourceRemovalMessage,
+      requiresRestartAgents
+    }
+  }
+
+  async exportGlobalJson(input: ExportGlobalJsonInput): Promise<ExportGlobalJsonOutput> {
+    if (!input || typeof input !== 'object' || !Array.isArray(input.selections) || input.selections.length === 0) {
+      throw new EngineError('invalid_params', '至少选择一个要导出的 MCP 条目')
+    }
+    for (const sel of input.selections) {
+      if (!sel || typeof sel !== 'object') {
+        throw new EngineError('invalid_params', '导出选择项格式不合法')
+      }
+      assertValidAgentId(sel.agentId)
+      if (typeof sel.serverName !== 'string' || !sel.serverName.trim() || /[\r\n\0]/.test(sel.serverName)) {
+        throw new EngineError('invalid_params', '导出条目的 serverName 不合法')
+      }
+    }
+
+    const ledgerAll = await this.ledger.loadAll()
+    const scanCache = new Map<AgentId, AdapterReadResult>()
+    const mcpServers: Record<string, Record<string, unknown>> = {}
+    const canonicalByKey = new Map<string, string>()
+    const redactedEnvVarsSet = new Set<string>()
+    let hasRedactedSecrets = false
+    const conflicts: string[] = []
+    const warnings: string[] = []
+
+    for (const sel of input.selections) {
+      let scan = scanCache.get(sel.agentId)
+      if (!scan) {
+        const adapter = getAgentAdapter(sel.agentId)
+        const configPath = adapter.resolveConfigPath(this.homeDir, this.pathOverrides)
+        scan = await adapter.read(configPath)
+        scanCache.set(sel.agentId, scan)
+      }
+
+      if (scan.parseError) {
+        warnings.push(`读取 ${sel.agentId} 配置失败: ${scan.parseError}`)
+        continue
+      }
+
+      const record =
+        scan.records.find((r) => r.name === sel.serverName) ??
+        scan.records.find((r) => r.name === sel.serverName.trim())
+      if (!record) {
+        warnings.push(`在 ${sel.agentId} 中未找到条目 "${sel.serverName}"，已跳过`)
+        continue
+      }
+
+      if (isReservedObjectKey(record.name)) {
+        warnings.push(`条目名称 "${record.name}" 属于保留关键字，已跳过导出`)
+        continue
+      }
+
+      const ledgerEntry = ledgerAll[`${sel.agentId}::${record.name}`]
+      let exportSpec = record.spec
+      if (input.includeSecrets !== true) {
+        const redaction = redactSpecForGlobalExport(record.spec, ledgerEntry?.secretFields)
+        exportSpec = redaction.spec
+        if (redaction.hasRedactedSecrets) {
+          hasRedactedSecrets = true
+          for (const v of redaction.redactedEnvVars) {
+            redactedEnvVarsSet.add(v)
+          }
+        }
+      }
+
+      const entryObj = toGlobalJsonServerEntry(exportSpec)
+      const canonical = canonicalizeGlobalJsonEntry(entryObj)
+
+      if (!Object.prototype.hasOwnProperty.call(mcpServers, record.name)) {
+        mcpServers[record.name] = entryObj
+        canonicalByKey.set(record.name, canonical)
+        continue
+      }
+
+      if (canonicalByKey.get(record.name) === canonical) {
+        continue
+      }
+
+      let uniqueName = `${record.name}-${sel.agentId}`
+      let suffixIndex = 2
+      while (
+        Object.prototype.hasOwnProperty.call(mcpServers, uniqueName) &&
+        canonicalByKey.get(uniqueName) !== canonical
+      ) {
+        uniqueName = `${record.name}-${sel.agentId}-${suffixIndex++}`
+      }
+      if (!Object.prototype.hasOwnProperty.call(mcpServers, uniqueName)) {
+        mcpServers[uniqueName] = entryObj
+        canonicalByKey.set(uniqueName, canonical)
+      }
+      conflicts.push(`${record.name} (${sel.agentId} -> ${uniqueName})`)
+      warnings.push(`条目 "${record.name}" 在 ${sel.agentId} 上的配置与已选配置存在差异，已重命名为 "${uniqueName}"`)
+    }
+
+    return {
+      jsonText: JSON.stringify({ mcpServers }, null, 2),
+      serverCount: Object.keys(mcpServers).length,
+      hasRedactedSecrets,
+      redactedEnvVars: Array.from(redactedEnvVarsSet),
+      conflicts,
+      warnings
     }
   }
 

@@ -114,6 +114,24 @@ export function createActivate(overrides: Partial<EngineOptions> = {}): (orca: O
       return result
     })
 
+    orca.panels.handle('mcp.sync', async (input) => {
+      const result = toStrictJson(await engine.sync(input))
+      const affectedAgents = Array.from(
+        new Set<AgentId>([
+          ...result.results.filter((r) => r.status === 'installed').map((r) => r.agentId),
+          ...(result.sourceRemoved ? [input.fromAgentId] : [])
+        ])
+      )
+      if (affectedAgents.length > 0 || result.requiresRestartAgents.length > 0) {
+        postChanged(orca, 'sync', affectedAgents, result.requiresRestartAgents)
+      }
+      return result
+    })
+
+    orca.panels.handle('mcp.exportGlobalJson', async (input) =>
+      toStrictJson(await engine.exportGlobalJson(input))
+    )
+
     orca.panels.handle('mcp.checkUpdates', async (input) =>
       toStrictJson(await engine.checkUpdates(input ?? {}))
     )

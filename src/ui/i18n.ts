@@ -150,6 +150,10 @@ export function backupReasonLabel(t: Translate, reason: BackupRecord['reason']):
       return t('更新前快照', 'Before update')
     case 'restore':
       return t('恢复前快照', 'Before restore')
+    case 'sync':
+      return t('同步前快照', 'Before sync')
+    case 'move':
+      return t('迁移前快照', 'Before move')
   }
 }
 
@@ -164,6 +168,10 @@ export function backupReasonTone(reason: BackupRecord['reason']): Tone {
       return 'danger'
     case 'restore':
       return 'success'
+    case 'sync':
+      return 'accent'
+    case 'move':
+      return 'warning'
   }
 }
 
