@@ -4,6 +4,12 @@
   "name": "MCP Market",
   "version": "0.1.0",
   "description": "Discover, install, update, and manage MCP servers across 8 local AI coding agents.",
+  "author": {
+    "name": "Owen Qiao",
+    "url": "https://github.com/qyw20080621-sketch"
+  },
+  "repository": "https://github.com/qyw20080621-sketch/orca-plugin-mcp-market",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.246"
   },

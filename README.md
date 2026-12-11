@@ -1,6 +1,33 @@
 # MCP Market
 
-A right-sidebar panel (`src/panel.tsx`) and the plugin's own worker (`src/worker.ts`). The panel asks with `plugin.request`, the worker answers with `orca.panels.handle`, keeps the total in `orca.storage` and tells every open panel with `orca.panels.post`; `src/protocol.ts` types both sides. Orca transpiles both files when they load, so there is no build step: save and the panel or worker reloads (a worker reload drops its in-memory state, so keep what must last in storage). `orca plugin test .` runs `src/panel.test.tsx` and `src/worker.test.ts` in Node with `orca/testing`, and `orca plugin check .` renders the panel with the worker in each `src/panel.check.ts` scenario; `npx tsc -p .` type-checks against the typings `orca plugin types .` writes to `.orca/types/`. With the folder loaded, `orca plugin dev request . counter.add --data '{"by":1}'` calls the worker as the panel does.
+An [Orca](https://github.com/stablyai/orca) plugin (`worker-panel`) to discover, install, update, and remove MCP servers across **8 local AI coding agents** without polluting Orca's global MCP list or bloating unrelated agents' tool schemas.
+
+## Install
+
+```sh
+orca plugin install qyw20080621-sketch/orca-plugin-mcp-market
+```
+
+Review the permissions prompt (`trusted-worker`, `storage:own`, `workspace:read`, `agent:read`) and approve with `--approve <fingerprint>` as printed by Orca.
+
+## Supported Agents & Config Formats
+
+| Agent | Config Path | Format | Notes |
+|---|---|---|---|
+| Codex | `~/.codex/config.toml` | TOML | Managed fenced blocks under `[mcp_servers.<name>]` |
+| Grok | `~/.grok/config.toml` | TOML | Managed fenced blocks under `[mcp_servers.<name>]` |
+| Cursor | `~/.cursor/mcp.json` | JSON | `mcpServers.<name>` |
+| OpenCode | `~/.config/opencode/opencode.json` | JSON | `mcp.<name>` (`local` / `remote`) |
+| CodeBuddy | `~/.codebuddy/.mcp.json` | JSON | `mcpServers.<name>` |
+| GitHub Copilot | `~/.copilot/mcp-config.json` | JSON | `mcpServers.<name>` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | JSON | `mcpServers.<name>` (safe on 0-byte file) |
+| DeepSeek Harness (ACP) | `~/.dsh/profiles/acp/cordis.patch.yml` | YAML | Lossless CST `- insert:` preserving `llm-pi-ai` |
+
+## Architecture
+
+- `src/protocol.ts` — Strongly typed `PluginRequests` and `PluginPanelEvents` contract shared between panel and worker.
+- `src/worker.ts` & `src/core/` — Core engine (`engine.ts`), Official MCP Registry `v0.1` + Smithery clients (`registry.ts`), salted-hash redacted ledger (`ledger.ts`), snapshot backups (`backups.ts`), secret redaction/validation (`secrets.ts`), atomic file writes (`atomic-fs.ts`), and format-preserving adapters (`adapters/`).
+- Orca `# BEGIN ORCA MCP SERVERS ...` blocks are treated as read-only and never overwritten. Uninstalling checks the ledger hash first (requiring explicit `force` when locally modified) to leave unrelated bytes untouched.
 
 ## Panel
 
