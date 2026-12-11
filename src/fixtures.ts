@@ -649,6 +649,16 @@ export function syncInstalledState(input: SyncInput, state: ListInstalledOutput)
     if (!agent) continue
     const existing = agent.entries.find((entry) => entry.name === source.name)
     let resolvedName = source.name
+    if (existing && existing.ownership === 'orca' && policy !== 'rename') {
+      results.push({
+        agentId,
+        serverName: source.name,
+        status: 'blocked',
+        conflict: 'orca-managed',
+        error: '目标名称受 Orca 托管块保护，拒绝覆盖或修改'
+      })
+      continue
+    }
     if (existing && policy === 'skip') {
       results.push({
         agentId,
@@ -708,7 +718,6 @@ export function syncInstalledState(input: SyncInput, state: ListInstalledOutput)
     }
     const hasFailed = results.some((item) => item.status === 'failed' || item.status === 'blocked')
     const hasInstalled = results.some((item) => item.status === 'installed')
-    sourceBackupId = `backup-move-${input.fromAgentId}`
     if (hasFailed) {
       sourceRemovalMessage = '部分目标 Agent 写入失败或被阻止，已保留来源条目'
     } else if (!hasInstalled) {
@@ -716,6 +725,7 @@ export function syncInstalledState(input: SyncInput, state: ListInstalledOutput)
     } else {
       sourceAgent.entries = sourceAgent.entries.filter((entry) => entry.name !== input.serverName)
       sourceRemoved = true
+      sourceBackupId = `backup-move-${input.fromAgentId}`
       if (!requiresRestartAgents.includes(input.fromAgentId)) {
         requiresRestartAgents.push(input.fromAgentId)
       }

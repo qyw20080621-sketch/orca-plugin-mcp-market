@@ -147,7 +147,7 @@ export function createActivate(overrides: Partial<EngineOptions> = {}): (orca: O
     orca.panels.handle('mcp.listBackups', async () => toStrictJson(await engine.listBackups()))
 
     orca.panels.handle('mcp.restoreBackup', async (input) => {
-      const result = toStrictJson(await engine.restoreBackup(input.backupId))
+      const result = toStrictJson(await engine.restoreBackup(input?.backupId ?? ''))
       if (result.restored) {
         postChanged(orca, 'restore', [result.agentId], result.requiresRestartAgents)
       }

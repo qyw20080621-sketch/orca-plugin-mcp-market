@@ -31,6 +31,7 @@ import {
   exportNoticeAtom,
   installedAtom,
   installerAtom,
+  invalidateExportOutput,
   loadBackups,
   loadInstalled,
   loadSettings,
@@ -42,6 +43,9 @@ import {
   searchSortAtom,
   searchSourceAtom,
   tabAtom,
+  uninstallConfirmAtom,
+  uninstallDriftAtom,
+  uninstallResultAtom,
   updatesAtom,
   updatesLoadingAtom,
   type PanelTab
@@ -84,6 +88,9 @@ function PanelHeader(): OrcaNode {
             icon="refresh"
             disabled={busy}
             onPress={() => {
+              set(uninstallConfirmAtom, null)
+              set(uninstallDriftAtom, null)
+              set(uninstallResultAtom, null)
               void loadInstalled()
               void loadBackups()
             }}
@@ -208,6 +215,9 @@ export function setup(ctx: PanelContext): void {
     plugin.on('mcp.changed', (event) => {
       if (event.requiresRestartAgents.length > 0) {
         announceRestart(event.requiresRestartAgents, event.kind)
+      }
+      if (event.kind !== 'settings') {
+        invalidateExportOutput()
       }
       void loadInstalled()
       void loadBackups()

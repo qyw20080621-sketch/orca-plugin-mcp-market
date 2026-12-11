@@ -139,7 +139,12 @@ function parseDshItems(raw: string): { items: ParsedDshItem[]; parseError?: stri
 
     const startOffset = node.range ? node.range[0] : 0
     const line = offsetToLine(raw, startOffset)
-    const orcaManaged = orcaBlocks.some((b) => line >= b.startLine && line <= b.endLine)
+    const orcaManaged =
+      orcaBlocks.some((b) => line >= b.startLine && line <= b.endLine) ||
+      obj.managedBy === 'orca' ||
+      obj._orcaManaged === true ||
+      cfgObj.managedBy === 'orca' ||
+      cfgObj._orcaManaged === true
     const mcpMarketFenced = marketBlocks.some(
       (b) => b.tag === serverName && line >= b.startLine && line <= b.endLine
     )
@@ -282,10 +287,10 @@ export class DshMcpAdapter implements AgentAdapter {
       if (parseError) {
         throw new Error(parseError)
       }
-      const existing = items.find((i) => i.serverName === serverName)
-      if (existing?.orcaManaged) {
+      if (items.some((i) => i.serverName === serverName && i.orcaManaged)) {
         throw new Error(`条目 "${serverName}" 属于 Orca 托管配置，禁止修改`)
       }
+      const existing = items.find((i) => i.serverName === serverName)
       if (existing && !preservedId && existing.originalId) {
         preservedId = existing.originalId
       }
@@ -327,10 +332,10 @@ export class DshMcpAdapter implements AgentAdapter {
       throw new Error(parseError)
     }
 
-    const existing = items.find((i) => i.serverName === serverName)
-    if (existing?.orcaManaged) {
+    if (items.some((i) => i.serverName === serverName && i.orcaManaged)) {
       throw new Error(`条目 "${serverName}" 属于 Orca 托管配置，禁止卸载`)
     }
+    const existing = items.find((i) => i.serverName === serverName)
 
     const fenceResult = removeMcpMarketFence(content, serverName)
     if (fenceResult.removed) {

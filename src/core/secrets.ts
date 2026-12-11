@@ -7,7 +7,10 @@ const ENV_REF_ONLY_RE =
   /^\s*(?:(?:Bearer|Token|Basic|ApiKey|Api-Key)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}\s*$/i
 const SENSITIVE_KEY_RE =
   /(?:api[_-]?key|token|secret|password|passphrase|authorization|bearer|credential|private[_-]?key|access[_-]?key|cookie|x-api-key)/i
-const SENSITIVE_QUERY_PARAM_RE = /(api[_-]?key|token|secret|key|auth|password)/i
+const SENSITIVE_QUERY_PARAM_RE = /(api[_-]?key|token|secret|key|auth|password|passphrase|credential)/i
+const AUTH_SCHEME_RE = /^\s*(Bearer|Token|Basic|ApiKey|Api-Key)\s+/i
+const BEARER_LITERAL_RE = /^\s*Bearer\s+\S+/i
+const ENV_REF_TOKEN_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/g
 const SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -128,24 +131,60 @@ export function resolveInstallSecrets(
   return { resolvedSpec: spec, secretFields }
 }
 
-function redactUrl(rawUrl: string): string {
+function safeDecodeURIComponent(value: string): string {
   try {
-    const parsed = new URL(rawUrl)
-    let changed = false
-    if (parsed.password && !isEnvRefExpression(decodeURIComponent(parsed.password))) {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function parseUrlWithEnvRefSentinels(rawUrl: string): {
+  parsed: URL
+  envRefSentinels: { sentinel: string; original: string }[]
+  restore: (text: string) => string
+} | null {
+  const envRefSentinels: { sentinel: string; original: string }[] = []
+  let idx = 0
+  const masked = rawUrl.replace(ENV_REF_TOKEN_RE, (match) => {
+    const sentinel = `mcpref${idx++}x`
+    envRefSentinels.push({ sentinel, original: match })
+    return sentinel
+  })
+  const restore = (text: string): string => {
+    let out = text
+    for (const item of envRefSentinels) {
+      out = out.replace(item.sentinel, () => item.original)
+    }
+    return out
+  }
+  try {
+    return { parsed: new URL(masked), envRefSentinels, restore }
+  } catch {
+    return null
+  }
+}
+
+function redactUrl(rawUrl: string): string {
+  const prep = parseUrlWithEnvRefSentinels(rawUrl)
+  if (!prep) return rawUrl
+  const { parsed, restore } = prep
+  let changed = false
+  if (parsed.password) {
+    const decodedPass = restore(safeDecodeURIComponent(parsed.password))
+    if (!isEnvRefExpression(decodedPass)) {
       parsed.password = 'REDACTED'
       changed = true
     }
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(k) && v && !isEnvRefExpression(v)) {
-        parsed.searchParams.set(k, REDACTED_MARKER)
-        changed = true
-      }
-    }
-    return changed ? parsed.toString() : rawUrl
-  } catch {
-    return rawUrl
   }
+  for (const [k, v] of Array.from(parsed.searchParams.entries())) {
+    const restoredVal = restore(v)
+    if (SENSITIVE_QUERY_PARAM_RE.test(k) && restoredVal && !isEnvRefExpression(restoredVal)) {
+      parsed.searchParams.set(k, REDACTED_MARKER)
+      changed = true
+    }
+  }
+  return changed ? restore(parsed.toString()) : rawUrl
 }
 
 /**
@@ -173,7 +212,9 @@ export function redactConfigSpec(
   if (spec.env && Object.keys(spec.env).length > 0) {
     const nextEnv: Record<string, string> = {}
     for (const [k, v] of Object.entries(spec.env)) {
-      if ((declaredEnv.has(k) || isLikelySecretKey(k)) && v && !isEnvRefExpression(v)) {
+      if (isReservedObjectKey(k)) continue
+      const isSecretField = declaredEnv.has(k) || isLikelySecretKey(k) || BEARER_LITERAL_RE.test(v)
+      if (isSecretField && v && !isEnvRefExpression(v)) {
         nextEnv[k] = REDACTED_MARKER
         hasSecrets = true
       } else {
@@ -183,7 +224,7 @@ export function redactConfigSpec(
         nextEnv[k] = v
       }
     }
-    out.env = nextEnv
+    if (Object.keys(nextEnv).length > 0) out.env = nextEnv
   }
 
   if (spec.url !== undefined) {
@@ -195,11 +236,10 @@ export function redactConfigSpec(
   if (spec.headers && Object.keys(spec.headers).length > 0) {
     const nextHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(spec.headers)) {
-      if (
-        (declaredHeader.has(k.toLowerCase()) || isLikelySecretKey(k)) &&
-        v &&
-        !isEnvRefExpression(v)
-      ) {
+      if (isReservedObjectKey(k)) continue
+      const isSecretField =
+        declaredHeader.has(k.toLowerCase()) || isLikelySecretKey(k) || BEARER_LITERAL_RE.test(v)
+      if (isSecretField && v && !isEnvRefExpression(v)) {
         nextHeaders[k] = REDACTED_MARKER
         hasSecrets = true
       } else {
@@ -212,7 +252,7 @@ export function redactConfigSpec(
         nextHeaders[k] = v
       }
     }
-    out.headers = nextHeaders
+    if (Object.keys(nextHeaders).length > 0) out.headers = nextHeaders
   }
 
   return { redacted: out, hasSecrets }
@@ -269,7 +309,7 @@ export function inferSecretFields(spec: McpServerConfigSpec): SecretFieldMeta[] 
   const fields: SecretFieldMeta[] = []
   if (spec.env) {
     for (const [key, value] of Object.entries(spec.env)) {
-      if (isLikelySecretKey(key)) {
+      if (isLikelySecretKey(key) || BEARER_LITERAL_RE.test(value)) {
         fields.push({
           target: 'env',
           key,
@@ -280,7 +320,7 @@ export function inferSecretFields(spec: McpServerConfigSpec): SecretFieldMeta[] 
   }
   if (spec.headers) {
     for (const [key, value] of Object.entries(spec.headers)) {
-      if (isLikelySecretKey(key)) {
+      if (isLikelySecretKey(key) || BEARER_LITERAL_RE.test(value)) {
         fields.push({
           target: 'header',
           key,
@@ -293,57 +333,67 @@ export function inferSecretFields(spec: McpServerConfigSpec): SecretFieldMeta[] 
 }
 
 function redactUrlToEnvRefs(rawUrl: string): { url: string; redactedVars: string[] } {
-  try {
-    const parsed = new URL(rawUrl)
-    const replacements: { sentinel: string; placeholder: string }[] = []
-    const redactedVars: string[] = []
-    let hasLiteralRedaction = false
-    let seq = 0
+  const prep = parseUrlWithEnvRefSentinels(rawUrl)
+  if (!prep) return { url: rawUrl, redactedVars: [] }
 
-    if (parsed.password) {
-      const decodedPass = decodeURIComponent(parsed.password)
-      if (!isEnvRefExpression(decodedPass)) {
-        const varName = 'MCP_URL_PASSWORD'
-        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
-        parsed.password = sentinel
-        replacements.push({ sentinel, placeholder: `\${${varName}}` })
-        redactedVars.push(varName)
-        hasLiteralRedaction = true
-      } else {
-        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
-        parsed.password = sentinel
-        replacements.push({ sentinel, placeholder: decodedPass })
-      }
-    }
+  const { parsed, restore } = prep
+  const replacements: { sentinel: string; placeholder: string }[] = []
+  const redactedVars: string[] = []
+  let hasLiteralRedaction = false
+  let seq = 0
 
-    for (const [k, v] of Array.from(parsed.searchParams.entries())) {
-      if (!v) continue
-      if (SENSITIVE_QUERY_PARAM_RE.test(k) && !isEnvRefExpression(v)) {
-        const varName = sanitizeEnvVarName(k)
-        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
-        parsed.searchParams.set(k, sentinel)
-        replacements.push({ sentinel, placeholder: `\${${varName}}` })
-        redactedVars.push(varName)
-        hasLiteralRedaction = true
-      } else if (isEnvRefExpression(v)) {
-        const sentinel = `__MCP_EXPORT_REF_${seq++}__`
-        parsed.searchParams.set(k, sentinel)
-        replacements.push({ sentinel, placeholder: v })
-      }
+  if (parsed.password) {
+    const decodedPass = restore(safeDecodeURIComponent(parsed.password))
+    if (!isEnvRefExpression(decodedPass)) {
+      const varName = 'MCP_URL_PASSWORD'
+      const sentinel = `mcpexportref${seq++}x`
+      parsed.password = sentinel
+      replacements.push({ sentinel, placeholder: `\${${varName}}` })
+      redactedVars.push(varName)
+      hasLiteralRedaction = true
+    } else {
+      const sentinel = `mcpexportref${seq++}x`
+      parsed.password = sentinel
+      replacements.push({ sentinel, placeholder: decodedPass })
     }
+  }
 
-    if (!hasLiteralRedaction) {
-      return { url: rawUrl, redactedVars: [] }
+  for (const [k, v] of Array.from(parsed.searchParams.entries())) {
+    const restoredVal = restore(v)
+    if (!restoredVal) continue
+    if (SENSITIVE_QUERY_PARAM_RE.test(k) && !isEnvRefExpression(restoredVal)) {
+      const varName = sanitizeEnvVarName(k)
+      const sentinel = `mcpexportref${seq++}x`
+      parsed.searchParams.set(k, sentinel)
+      replacements.push({ sentinel, placeholder: `\${${varName}}` })
+      redactedVars.push(varName)
+      hasLiteralRedaction = true
+    } else if (isEnvRefExpression(restoredVal)) {
+      const sentinel = `mcpexportref${seq++}x`
+      parsed.searchParams.set(k, sentinel)
+      replacements.push({ sentinel, placeholder: restoredVal })
     }
+  }
 
-    let serialized = parsed.toString()
-    for (const r of replacements) {
-      serialized = serialized.replace(r.sentinel, r.placeholder)
-    }
-    return { url: serialized, redactedVars }
-  } catch {
+  if (!hasLiteralRedaction) {
     return { url: rawUrl, redactedVars: [] }
   }
+
+  let serialized = parsed.toString()
+  for (const r of replacements) {
+    serialized = serialized.replace(r.sentinel, () => r.placeholder)
+  }
+  serialized = restore(serialized)
+  return { url: serialized, redactedVars }
+}
+
+function formatSecretPlaceholder(key: string, value: string): { formatted: string; varName: string } {
+  const varName = sanitizeEnvVarName(key)
+  const schemeMatch = AUTH_SCHEME_RE.exec(value)
+  if (schemeMatch) {
+    return { formatted: `${schemeMatch[1]} \${${varName}}`, varName }
+  }
+  return { formatted: `\${${varName}}`, varName }
 }
 
 /**
@@ -373,16 +423,18 @@ export function redactSpecForGlobalExport(
   if (spec.env && Object.keys(spec.env).length > 0) {
     const nextEnv: Record<string, string> = {}
     for (const [k, v] of Object.entries(spec.env)) {
-      if ((declaredEnv.has(k) || isLikelySecretKey(k)) && v && !isEnvRefExpression(v)) {
-        const varName = sanitizeEnvVarName(k)
-        nextEnv[k] = /^Bearer\s+/i.test(v) ? `Bearer \${${varName}}` : `\${${varName}}`
+      if (isReservedObjectKey(k)) continue
+      const isSecretField = declaredEnv.has(k) || isLikelySecretKey(k) || BEARER_LITERAL_RE.test(v)
+      if (isSecretField && v && !isEnvRefExpression(v)) {
+        const { formatted, varName } = formatSecretPlaceholder(k, v)
+        nextEnv[k] = formatted
         redactedVars.add(varName)
         hasRedactedSecrets = true
       } else {
         nextEnv[k] = v
       }
     }
-    out.env = nextEnv
+    if (Object.keys(nextEnv).length > 0) out.env = nextEnv
   }
 
   if (spec.url !== undefined) {
@@ -397,20 +449,19 @@ export function redactSpecForGlobalExport(
   if (spec.headers && Object.keys(spec.headers).length > 0) {
     const nextHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(spec.headers)) {
-      if (
-        (declaredHeader.has(k.toLowerCase()) || isLikelySecretKey(k)) &&
-        v &&
-        !isEnvRefExpression(v)
-      ) {
-        const varName = sanitizeEnvVarName(k)
-        nextHeaders[k] = /^Bearer\s+/i.test(v) ? `Bearer \${${varName}}` : `\${${varName}}`
+      if (isReservedObjectKey(k)) continue
+      const isSecretField =
+        declaredHeader.has(k.toLowerCase()) || isLikelySecretKey(k) || BEARER_LITERAL_RE.test(v)
+      if (isSecretField && v && !isEnvRefExpression(v)) {
+        const { formatted, varName } = formatSecretPlaceholder(k, v)
+        nextHeaders[k] = formatted
         redactedVars.add(varName)
         hasRedactedSecrets = true
       } else {
         nextHeaders[k] = v
       }
     }
-    out.headers = nextHeaders
+    if (Object.keys(nextHeaders).length > 0) out.headers = nextHeaders
   }
 
   return {

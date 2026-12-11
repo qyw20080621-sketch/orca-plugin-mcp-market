@@ -1,5 +1,6 @@
 import * as path from 'node:path'
 import type { AgentDescriptor, AgentId } from '../../protocol.ts'
+import { isReservedObjectKey } from '../secrets.ts'
 
 export const AGENT_DESCRIPTORS: Record<AgentId, AgentDescriptor> = {
   codex: {
@@ -71,7 +72,7 @@ export function toStringRecord(value: unknown): Record<string, string> | undefin
   if (!isPlainObject(value)) return undefined
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(value)) {
-    if (v === undefined || v === null) continue
+    if (v === undefined || v === null || isReservedObjectKey(k)) continue
     out[k] = typeof v === 'string' ? v : String(v)
   }
   return Object.keys(out).length > 0 ? out : undefined

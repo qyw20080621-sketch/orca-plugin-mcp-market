@@ -946,3 +946,65 @@ test('sources tab labels sync and move backup snapshots in both locales', async 
   assert.deepEqual(zh.errors, [])
   await zh.unmount()
 })
+
+test('global JSON output clears on selection change, Align skips Orca conflicts, and sync/uninstall drawers reset cleanly', async () => {
+  const fixture = installedFixture()
+  // 在 grok 上增加一个与 codex::github 不同配置但属于 orca 托管的同名条目，验证 Align differing copies 自动跳过 Orca 冲突
+  const grok = fixture.agents.find((a) => a.agentId === 'grok')!
+  grok.entries.push({
+    agentId: 'grok',
+    name: 'github',
+    ownership: 'orca',
+    config: { transport: 'http', url: 'https://orca-github.local/mcp' },
+    hasSecrets: false,
+    configFingerprint: 'fp-github-orca-99'
+  })
+  fixture.totalInstalled += 1
+
+  const { host } = makeHost({ installed: fixture })
+  const view = await mount(panel, { host })
+
+  // 1. 生成 JSON 后修改勾选或全选必须立即清空过期 JSON 输出，避免保存陈旧结果
+  await view.toggle(inCard(view, { role: 'checkbox', label: 'Select github' }, 'codex::github'))
+  await view.toggle(view.findAll({ type: 'Collapsible', label: 'Export Global JSON' })[0]!)
+  await view.press(button(view, 'Generate Global JSON'))
+  assert.ok(view.find({ type: 'CodeView' }), 'JSON output present after generate')
+
+  await view.toggle(inCard(view, { role: 'checkbox', label: 'Select exa' }, 'copilot::exa'))
+  assert.equal(view.find({ type: 'CodeView' }), null, 'changing selection must clear stale JSON output')
+
+  await view.press(button(view, 'Generate Global JSON'))
+  assert.ok(view.find({ type: 'CodeView' }))
+  await view.press(button(view, 'Select all'))
+  assert.equal(view.find({ type: 'CodeView' }), null, 'Select all must clear stale JSON output')
+
+  // 2. Align differing copies 排除来源自身并跳过 Orca 托管冲突（仅选 antigravity，不选 grok）
+  await view.press(button(view, 'Convert / Sync', 'codex::github'))
+  await view.press(button(view, 'Align differing copies'))
+  assert.equal(view.valueOf({ role: 'checkbox', label: 'Antigravity (Installed · differs)' }), true)
+  assert.equal(view.valueOf({ role: 'checkbox', label: 'Grok (Installed · differs)' }), false)
+  assert.ok(view.find({ text: '1 targets selected' }))
+
+  // 3. 切换到卸载确认时自动关闭同步抽屉，切回同步抽屉时自动关闭卸载确认
+  await view.press(button(view, 'Uninstall', 'cursor::handwritten-sse'))
+  assert.equal(view.find({ text: 'Sync conflict policy' }), null, 'opening uninstall confirm must close sync drawer')
+  assert.ok(view.find({ text: /This entry was installed manually or externally/ }))
+
+  await view.press(button(view, 'Convert / Sync', 'codex::github'))
+  assert.equal(
+    view.find({ text: /This entry was installed manually or externally/ }),
+    null,
+    'opening sync drawer must close uninstall confirm'
+  )
+  assert.ok(view.find({ label: 'Sync conflict policy' }))
+
+  // 4. 点击刷新按钮清理未确认的卸载弹窗且无报错
+  await view.press(button(view, 'Uninstall', 'cursor::handwritten-sse'))
+  assert.ok(view.find({ text: /This entry was installed manually or externally/ }))
+  await view.press(button(view, 'Refresh'))
+  assert.equal(view.find({ text: /This entry was installed manually or externally/ }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

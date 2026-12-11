@@ -116,9 +116,11 @@ function extractNamesInTomlBlocks(blocks: { innerText: string }[]): Set<string> 
   return names
 }
 
+const FENCE_MARKER_RE = /^\s*#\s*(?:BEGIN|END)\s+/i
+
 /**
  * 按行精确移除 TOML 中属于 `[mcp_servers.<name>]` 及 `[mcp_servers.<name>.*]` 的节，
- * 用于 overwrite 手动条目或强行卸载未带围栏的条目时保护其余内容与注释。
+ * 用于 overwrite 手动条目或卸载未带围栏的条目时保护其余内容、注释以及紧随其后的围栏（如 # BEGIN ORCA MCP SERVERS）。
  */
 function removeTomlServerSections(raw: string, serverName: string): { updated: string; removed: boolean } {
   const { eol, trailingNewline } = detectTextFormat(raw)
@@ -126,8 +128,33 @@ function removeTomlServerSections(raw: string, serverName: string): { updated: s
   const out: string[] = []
   let skipping = false
   let removed = false
+  let pendingComments: string[] = []
+  let sawBlankWhileSkipping = false
+
+  const flushDetachedComments = (): void => {
+    if (pendingComments.length > 0) {
+      if (out.length > 0 && out[out.length - 1] !== '') {
+        out.push('')
+      }
+      out.push(...pendingComments)
+      pendingComments = []
+    } else if (sawBlankWhileSkipping && out.length > 0 && out[out.length - 1] !== '') {
+      out.push('')
+    }
+    sawBlankWhileSkipping = false
+  }
 
   for (const line of lines) {
+    const trimmed = line.trim()
+
+    // 遇到任何 # BEGIN / # END 围栏标记时立即停止跳过，绝不吞掉 Orca 或其它 MCP-MARKET 围栏头
+    if (skipping && FENCE_MARKER_RE.test(line)) {
+      skipping = false
+      flushDetachedComments()
+      out.push(line)
+      continue
+    }
+
     const header = matchTomlTableHeader(line)
     if (header) {
       if (!header.isArray) {
@@ -135,21 +162,51 @@ function removeTomlServerSections(raw: string, serverName: string): { updated: s
         if (segs[0] === 'mcp_servers' && segs[1] === serverName) {
           skipping = true
           removed = true
+          pendingComments = []
+          sawBlankWhileSkipping = false
           continue
         }
       }
-      skipping = false
+      if (skipping) {
+        skipping = false
+        flushDetachedComments()
+      }
+      out.push(line)
+      continue
     }
 
-    if (!skipping) {
-      out.push(line)
+    if (skipping) {
+      if (trimmed === '') {
+        sawBlankWhileSkipping = true
+        if (pendingComments.length > 0) {
+          pendingComments.push(line)
+        }
+      } else if (trimmed.startsWith('#')) {
+        if (sawBlankWhileSkipping) {
+          pendingComments.push(line)
+        }
+      } else {
+        // 被删除节内的键值行：丢弃之前暂存的空行与节内注释
+        pendingComments = []
+        sawBlankWhileSkipping = false
+      }
+      continue
     }
+
+    out.push(line)
+  }
+
+  if (skipping && pendingComments.length > 0) {
+    flushDetachedComments()
   }
 
   if (!removed) return { updated: raw, removed: false }
-  // 去掉尾部多余空行，保持原末尾换行风格
+  // 去掉首尾多余空行，保持原末尾换行风格
   while (out.length > 0 && out[out.length - 1] === '') {
     out.pop()
+  }
+  while (out.length > 0 && out[0] === '') {
+    out.shift()
   }
   const joined = out.join(eol)
   return {

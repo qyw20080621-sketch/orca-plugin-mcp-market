@@ -48,12 +48,14 @@ import {
   computeConfigFingerprint,
   computeRedactedHash,
   inferSecretFields,
+  isEnvRefExpression,
   isReservedObjectKey,
   isValidServerName,
   REDACTED_MARKER,
   redactConfigSpec,
   redactSpecForGlobalExport,
-  resolveInstallSecrets
+  resolveInstallSecrets,
+  type SecretFieldMeta
 } from './secrets.ts'
 import type { AdapterReadResult, AdapterServerRecord, FetchLike, LedgerEntry, StorageLike } from './types.ts'
 
@@ -267,19 +269,56 @@ function evaluateTargetConflict(params: {
   }
 }
 
+function safeStringMap(rec?: Record<string, string>): Record<string, string> | undefined {
+  if (!rec) return undefined
+  const out: Record<string, string> = Object.create(null) as Record<string, string>
+  let count = 0
+  for (const [k, v] of Object.entries(rec)) {
+    if (isReservedObjectKey(k)) continue
+    out[k] = v
+    count++
+  }
+  return count > 0 ? out : undefined
+}
+
 function toGlobalJsonServerEntry(spec: McpServerConfigSpec): Record<string, unknown> {
   if (spec.transport === 'stdio') {
+    const env = safeStringMap(spec.env)
     return {
       command: spec.command ?? '',
       ...(spec.args && spec.args.length > 0 ? { args: [...spec.args] } : {}),
-      ...(spec.env && Object.keys(spec.env).length > 0 ? { env: { ...spec.env } } : {})
+      ...(env ? { env } : {})
     }
   }
+  const headers = safeStringMap(spec.headers)
   return {
     url: spec.url ?? '',
     type: spec.transport,
-    ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: { ...spec.headers } } : {})
+    ...(headers ? { headers } : {})
   }
+}
+
+function mergeSyncedSecretFields(
+  spec: McpServerConfigSpec,
+  ledgerFields?: readonly SecretFieldMeta[]
+): SecretFieldMeta[] {
+  const byKey = new Map<string, SecretFieldMeta>()
+  for (const field of ledgerFields ?? []) {
+    const actualVal =
+      field.target === 'env' ? spec.env?.[field.key] : spec.headers?.[field.key]
+    const mode =
+      actualVal !== undefined
+        ? (isEnvRefExpression(actualVal) ? 'envRef' : 'literal')
+        : field.mode
+    byKey.set(`${field.target}:${field.key}`, { target: field.target, key: field.key, mode })
+  }
+  for (const inferred of inferSecretFields(spec)) {
+    const k = `${inferred.target}:${inferred.key}`
+    if (!byKey.has(k)) {
+      byKey.set(k, inferred)
+    }
+  }
+  return Array.from(byKey.values())
 }
 
 function canonicalizeGlobalJsonEntry(entry: Record<string, unknown>): string {
@@ -667,7 +706,14 @@ export class McpMarketEngine {
   }
 
   async uninstall(input: UninstallInput): Promise<UninstallOutput> {
-    if (!input || !input.agentId || !input.serverName || /[\r\n\0]/.test(input.serverName)) {
+    if (
+      !input ||
+      !input.agentId ||
+      typeof input.serverName !== 'string' ||
+      !input.serverName.trim() ||
+      /[\r\n\0]/.test(input.serverName) ||
+      isReservedObjectKey(input.serverName.trim())
+    ) {
       throw new EngineError('invalid_params', '卸载需要提供合法的 agentId 与 serverName')
     }
     assertValidAgentId(input.agentId)
@@ -744,7 +790,12 @@ export class McpMarketEngine {
       throw new EngineError('invalid_params', '同步参数不能为空')
     }
     assertValidAgentId(input.fromAgentId)
-    if (typeof input.serverName !== 'string' || !input.serverName.trim() || /[\r\n\0]/.test(input.serverName)) {
+    if (
+      typeof input.serverName !== 'string' ||
+      !input.serverName.trim() ||
+      /[\r\n\0]/.test(input.serverName) ||
+      isReservedObjectKey(input.serverName.trim())
+    ) {
       throw new EngineError('invalid_params', '同步需要提供合法的 serverName')
     }
     if (!Array.isArray(input.targetAgents) || input.targetAgents.length === 0) {
@@ -810,9 +861,7 @@ export class McpMarketEngine {
     }
 
     const ledgerAll = await this.ledger.loadAll()
-    const secretFields = sourceLedger
-      ? sourceLedger.secretFields.map((s) => ({ ...s }))
-      : inferSecretFields(sourceRecord.spec)
+    const secretFields = mergeSyncedSecretFields(sourceRecord.spec, sourceLedger?.secretFields)
 
     const results: InstallResultItem[] = []
     const requiresRestartAgents: AgentId[] = []
@@ -947,19 +996,24 @@ export class McpMarketEngine {
           previousContent: prevSource.content,
           now: this.now()
         })
-        const removed = await sourceAdapter.remove(sourceConfigPath, sourceRecord.name, {
-          originalId: sourceRecord.originalId ?? sourceLedger?.originalId
-        })
-        if (removed) {
-          await this.ledger.remove(input.fromAgentId, sourceRecord.name)
-          if (!requiresRestartAgents.includes(input.fromAgentId)) {
-            requiresRestartAgents.push(input.fromAgentId)
+        try {
+          const removed = await sourceAdapter.remove(sourceConfigPath, sourceRecord.name, {
+            originalId: sourceRecord.originalId ?? sourceLedger?.originalId
+          })
+          if (removed) {
+            await this.ledger.remove(input.fromAgentId, sourceRecord.name)
+            if (!requiresRestartAgents.includes(input.fromAgentId)) {
+              requiresRestartAgents.push(input.fromAgentId)
+            }
+            sourceRemoved = true
+            sourceBackupId = moveBackup.id
+          } else {
+            sourceBackupId = moveBackup.id
+            sourceRemovalMessage = '来源配置文件中已无该条目，未执行删除'
           }
-          sourceRemoved = true
+        } catch (err) {
           sourceBackupId = moveBackup.id
-        } else {
-          sourceBackupId = moveBackup.id
-          sourceRemovalMessage = '来源配置文件中已无该条目，未执行删除'
+          sourceRemovalMessage = `目标已写入，但移除来源条目失败: ${(err as Error).message}`
         }
       }
     }
@@ -989,12 +1043,19 @@ export class McpMarketEngine {
 
     const ledgerAll = await this.ledger.loadAll()
     const scanCache = new Map<AgentId, AdapterReadResult>()
-    const mcpServers: Record<string, Record<string, unknown>> = {}
+    const mcpServers: Record<string, Record<string, unknown>> = Object.create(null) as Record<
+      string,
+      Record<string, unknown>
+    >
     const canonicalByKey = new Map<string, string>()
     const redactedEnvVarsSet = new Set<string>()
     let hasRedactedSecrets = false
     const conflicts: string[] = []
     const warnings: string[] = []
+
+    const resolvedItems: { agentId: AgentId; record: AdapterServerRecord }[] = []
+    const seenSelections = new Set<string>()
+    const reservedSelectedNames = new Set<string>()
 
     for (const sel of input.selections) {
       let scan = scanCache.get(sel.agentId)
@@ -1023,7 +1084,15 @@ export class McpMarketEngine {
         continue
       }
 
-      const ledgerEntry = ledgerAll[`${sel.agentId}::${record.name}`]
+      const selKey = `${sel.agentId}::${record.name}`
+      if (seenSelections.has(selKey)) continue
+      seenSelections.add(selKey)
+      reservedSelectedNames.add(record.name)
+      resolvedItems.push({ agentId: sel.agentId, record })
+    }
+
+    for (const { agentId, record } of resolvedItems) {
+      const ledgerEntry = ledgerAll[`${agentId}::${record.name}`]
       let exportSpec = record.spec
       if (input.includeSecrets !== true) {
         const redaction = redactSpecForGlobalExport(record.spec, ledgerEntry?.secretFields)
@@ -1049,20 +1118,22 @@ export class McpMarketEngine {
         continue
       }
 
-      let uniqueName = `${record.name}-${sel.agentId}`
+      let uniqueName = `${record.name}-${agentId}`
       let suffixIndex = 2
       while (
-        Object.prototype.hasOwnProperty.call(mcpServers, uniqueName) &&
-        canonicalByKey.get(uniqueName) !== canonical
+        isReservedObjectKey(uniqueName) ||
+        reservedSelectedNames.has(uniqueName) ||
+        (Object.prototype.hasOwnProperty.call(mcpServers, uniqueName) &&
+          canonicalByKey.get(uniqueName) !== canonical)
       ) {
-        uniqueName = `${record.name}-${sel.agentId}-${suffixIndex++}`
+        uniqueName = `${record.name}-${agentId}-${suffixIndex++}`
       }
       if (!Object.prototype.hasOwnProperty.call(mcpServers, uniqueName)) {
         mcpServers[uniqueName] = entryObj
         canonicalByKey.set(uniqueName, canonical)
       }
-      conflicts.push(`${record.name} (${sel.agentId} -> ${uniqueName})`)
-      warnings.push(`条目 "${record.name}" 在 ${sel.agentId} 上的配置与已选配置存在差异，已重命名为 "${uniqueName}"`)
+      conflicts.push(`${record.name} (${agentId} -> ${uniqueName})`)
+      warnings.push(`条目 "${record.name}" 在 ${agentId} 上的配置与已选配置存在差异，已重命名为 "${uniqueName}"`)
     }
 
     return {

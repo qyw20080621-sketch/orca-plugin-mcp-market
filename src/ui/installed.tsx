@@ -495,6 +495,8 @@ function installedEntry(params: {
                   )
             }
             onPress={() => {
+              set(syncDraftAtom, null)
+              set(uninstallResultAtom, null)
               if (uninstallable && !modified) {
                 set(uninstallDriftAtom, null)
                 set(uninstallConfirmAtom, params.confirmOpen ? null : key)

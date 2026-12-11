@@ -189,8 +189,18 @@ export function findFencedBlocks(raw: string, prefix: string): FencedBlockMatch[
  */
 export function findOrcaBlocks(raw: string): FencedBlockMatch[] {
   const primary = findFencedBlocks(raw, 'ORCA MCP SERVERS')
-  if (primary.length > 0) return primary
-  return findFencedBlocks(raw, 'ORCA')
+  const generic = findFencedBlocks(raw, 'ORCA')
+  if (primary.length === 0) return generic
+  if (generic.length === 0) return primary
+  const seen = new Set(primary.map((b) => b.startOffset))
+  const merged = [...primary]
+  for (const b of generic) {
+    if (!seen.has(b.startOffset)) {
+      seen.add(b.startOffset)
+      merged.push(b)
+    }
+  }
+  return merged.sort((a, b) => a.startOffset - b.startOffset)
 }
 
 export function buildFenceName(serverName: string): string {

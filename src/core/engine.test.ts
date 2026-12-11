@@ -567,3 +567,266 @@ X-Env-Ref = "Bearer \${ALREADY_REF}"
     assert.equal(rawParsed.mcpServers['remote-api'].headers?.Authorization, 'Bearer bearer-secret-789')
   })
 })
+
+test('hardening: TOML manual uninstall preserves adjacent Orca/MCP-MARKET fences & comments, DSH YAML Orca markers stay blocked, and sync validates inputs & merges secretFields', async () => {
+  await withTmpDir(async (home) => {
+    // 1. TOML: manual-top 紧邻 # BEGIN ORCA MCP SERVERS 与 # BEGIN MCP-MARKET fenced-srv
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    await fs.mkdir(path.dirname(codexPath), { recursive: true })
+    await fs.writeFile(
+      codexPath,
+      `model = "gpt-6.1"
+
+[mcp_servers.manual-top]
+command = "node"
+# inline comment inside manual-top
+args = ["a.js"]
+
+# BEGIN ORCA MCP SERVERS
+[mcp_servers.orca-adjacent]
+command = "orca-mcp"
+# END ORCA MCP SERVERS
+
+[mcp_servers.manual-mid]
+command = "node"
+args = ["mid.js"]
+
+# detached comment for keep-srv
+[mcp_servers.keep-srv]
+url = "https://keep.example.com/mcp"
+
+# BEGIN MCP-MARKET fenced-srv
+[mcp_servers.fenced-srv]
+command = "npx"
+args = ["-y", "fenced"]
+# END MCP-MARKET fenced-srv
+`,
+      'utf8'
+    )
+
+    // 2. DSH YAML: 同时验证 # BEGIN ORCA 与 managedBy: orca / _orcaManaged: true 标记均被阻断
+    const dshPath = path.join(home, '.dsh', 'profiles', 'acp', 'cordis.patch.yml')
+    await fs.mkdir(path.dirname(dshPath), { recursive: true })
+    await fs.writeFile(
+      dshPath,
+      `- insert:
+    - id: orca-prop-id
+      name: '@deepseek-ai/dsh-mcp-client'
+      managedBy: orca
+      config:
+        serverName: orca-prop-dsh
+        transport: stdio
+        command: orca-mcp
+`,
+      'utf8'
+    )
+
+    const storage = createMemoryStorage()
+    const engine = new McpMarketEngine({ storage, homeDir: home })
+
+    // 卸载紧邻 Orca 块的 manual-top：绝不能吞掉 # BEGIN ORCA MCP SERVERS
+    const remTop = await engine.uninstall({ agentId: 'codex', serverName: 'manual-top' })
+    assert.equal(remTop.removed, true)
+    const afterTop = await fs.readFile(codexPath, 'utf8')
+    assert.ok(afterTop.includes('# BEGIN ORCA MCP SERVERS'), 'must preserve # BEGIN ORCA MCP SERVERS fence')
+    assert.ok(afterTop.includes('# END ORCA MCP SERVERS'), 'must preserve # END ORCA MCP SERVERS fence')
+    assert.ok(!afterTop.includes('manual-top'))
+
+    // 再次扫描：orca-adjacent 必须仍然是 orca 归属且拒绝卸载
+    const listAfterTop = await engine.listInstalled()
+    const orcaAdj = listAfterTop.agents.find((a) => a.agentId === 'codex')!.entries.find((e) => e.name === 'orca-adjacent')
+    assert.equal(orcaAdj?.ownership, 'orca')
+    await assert.rejects(
+      () => engine.uninstall({ agentId: 'codex', serverName: 'orca-adjacent' }),
+      (err: unknown) => err instanceof EngineError && err.code === 'conflict'
+    )
+
+    // 卸载 manual-mid：必须保留后续节的独立注释与 # BEGIN MCP-MARKET 围栏
+    const remMid = await engine.uninstall({ agentId: 'codex', serverName: 'manual-mid' })
+    assert.equal(remMid.removed, true)
+    const afterMid = await fs.readFile(codexPath, 'utf8')
+    assert.ok(afterMid.includes('# detached comment for keep-srv'), 'must preserve detached comment for next section')
+    assert.ok(afterMid.includes('# BEGIN MCP-MARKET fenced-srv'), 'must preserve MCP-MARKET fence')
+
+    // DSH YAML managedBy: orca 标记必须识别为 orca 并阻断卸载和迁移
+    const dshOrca = listAfterTop.agents.find((a) => a.agentId === 'dsh')!.entries.find((e) => e.name === 'orca-prop-dsh')
+    assert.equal(dshOrca?.ownership, 'orca')
+    await assert.rejects(
+      () => engine.uninstall({ agentId: 'dsh', serverName: 'orca-prop-dsh' }),
+      (err: unknown) => err instanceof EngineError && err.code === 'conflict'
+    )
+
+    // 3. sync 输入校验：非法 agentId / 保留原型键 / 非法 conflictPolicy
+    await assert.rejects(
+      () =>
+        engine.sync({
+          fromAgentId: 'invalid-agent' as never,
+          serverName: 'keep-srv',
+          targetAgents: ['cursor']
+        }),
+      (err: unknown) => err instanceof EngineError && err.code === 'invalid_params'
+    )
+    for (const protoKey of ['__proto__', 'constructor', 'prototype']) {
+      await assert.rejects(
+        () =>
+          engine.sync({
+            fromAgentId: 'codex',
+            serverName: protoKey,
+            targetAgents: ['cursor']
+          }),
+        (err: unknown) => err instanceof EngineError && err.code === 'invalid_params'
+      )
+      await assert.rejects(
+        () => engine.uninstall({ agentId: 'codex', serverName: protoKey }),
+        (err: unknown) => err instanceof EngineError && err.code === 'invalid_params'
+      )
+    }
+    await assert.rejects(
+      () =>
+        engine.sync({
+          fromAgentId: 'codex',
+          serverName: 'keep-srv',
+          targetAgents: ['cursor'],
+          conflictPolicy: 'nuke' as never
+        }),
+      (err: unknown) => err instanceof EngineError && err.code === 'invalid_params'
+    )
+
+    // 4. 漂移源条目的 sync：用户手动把原本 envRef 改为 literal 并新增另一敏感键，同步后目标台账绝不泄密且完整脱敏
+    await engine.install({
+      serverName: 'drift-sync-srv',
+      source: 'manual',
+      sourceId: 'manual',
+      spec: { transport: 'stdio', command: 'npx', args: ['-y', 'demo'] },
+      secrets: [{ target: 'env', key: 'CUSTOM_OPAQUE_CRED', mode: 'envRef', value: 'OPAQUE_VAR' }],
+      targetAgents: ['cursor']
+    })
+    const cursorPath = path.join(home, '.cursor', 'mcp.json')
+    const curJson = JSON.parse(await fs.readFile(cursorPath, 'utf8')) as {
+      mcpServers: Record<string, { env?: Record<string, string> }>
+    }
+    const secret1 = 'lit-custom-cred-111'
+    const secret2 = 'lit-added-token-222'
+    curJson.mcpServers['drift-sync-srv'].env = {
+      CUSTOM_OPAQUE_CRED: secret1,
+      EXTRA_API_TOKEN: secret2
+    }
+    await fs.writeFile(cursorPath, JSON.stringify(curJson, null, 2) + '\n', 'utf8')
+
+    const syncDrifted = await engine.sync({
+      fromAgentId: 'cursor',
+      serverName: 'drift-sync-srv',
+      targetAgents: ['codebuddy']
+    })
+    assert.equal(syncDrifted.results[0].status, 'installed')
+    for (const k of await storage.keys()) {
+      const dump = JSON.stringify(await storage.get(k))
+      assert.ok(!dump.includes(secret1), `storage key ${k} must not leak secret1`)
+      assert.ok(!dump.includes(secret2), `storage key ${k} must not leak secret2`)
+    }
+    const listAfterSync = await engine.listInstalled()
+    const cbEntry = listAfterSync.agents
+      .find((a) => a.agentId === 'codebuddy')!
+      .entries.find((e) => e.name === 'drift-sync-srv')!
+    assert.equal(cbEntry.config.env?.CUSTOM_OPAQUE_CRED, REDACTED_MARKER)
+    assert.equal(cbEntry.config.env?.EXTRA_API_TOKEN, REDACTED_MARKER)
+  })
+})
+
+test('hardening: exportGlobalJson handles URL env-ref hosts, malformed percent passwords, custom Bearer headers, ledger secretFields, prototype keys, and non-colliding suffix renames', async () => {
+  await withTmpDir(async (home) => {
+    const storage = createMemoryStorage()
+    const engine = new McpMarketEngine({ storage, homeDir: home })
+
+    // 通过 install 注册一个非启发式键名 CUSTOM_NON_HEURISTIC 为 ledger secretField
+    const customSecret = 'opaque-ledger-secret-333'
+    await engine.install({
+      serverName: 'ledger-sec',
+      source: 'manual',
+      sourceId: 'manual',
+      spec: {
+        transport: 'http',
+        url: 'https://${MCP_HOST}/sse?api_key=host_query_secret_444&mode=live',
+        headers: { 'X-Custom-Header': 'Bearer custom-bearer-555' }
+      },
+      secrets: [{ target: 'header', key: 'X-Opaque-Field', mode: 'literal', value: customSecret }],
+      targetAgents: ['codex']
+    })
+
+    // 准备冲突场景：codex::github (A), cursor::github (B), opencode::github-cursor (C)
+    // 同时加入畸形百分号密码 URL 与 __proto__ 原型键
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    await fs.appendFile(
+      codexPath,
+      `\n[mcp_servers.github]\ncommand = "npx"\nargs = ["a"]\n\n[mcp_servers.malformed-url]\nurl = "https://u:p%ZZw@mcp.example.com/mcp?token=tok666"\n`,
+      'utf8'
+    )
+    const cursorPath = path.join(home, '.cursor', 'mcp.json')
+    await fs.mkdir(path.dirname(cursorPath), { recursive: true })
+    await fs.writeFile(
+      cursorPath,
+      '{"mcpServers":{"github":{"command":"npx","args":["b"]},"__proto__":{"command":"evil"}}}\n',
+      'utf8'
+    )
+    const opencodePath = path.join(home, '.config', 'opencode', 'opencode.json')
+    await fs.mkdir(path.dirname(opencodePath), { recursive: true })
+    await fs.writeFile(
+      opencodePath,
+      JSON.stringify(
+        {
+          mcp: {
+            'github-cursor': { type: 'local', command: ['npx', 'c'], enabled: true }
+          }
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    )
+
+    const out = await engine.exportGlobalJson({
+      selections: [
+        { agentId: 'codex', serverName: 'ledger-sec' },
+        { agentId: 'codex', serverName: 'malformed-url' },
+        { agentId: 'codex', serverName: 'github' },
+        { agentId: 'cursor', serverName: 'github' },
+        { agentId: 'cursor', serverName: 'github' }, // 重复选择不得重复告警
+        { agentId: 'opencode', serverName: 'github-cursor' },
+        { agentId: 'cursor', serverName: '__proto__' }
+      ]
+    })
+
+    // 不得泄露任何明文密钥
+    assert.ok(!out.jsonText.includes(customSecret))
+    assert.ok(!out.jsonText.includes('host_query_secret_444'))
+    assert.ok(!out.jsonText.includes('custom-bearer-555'))
+    assert.ok(!out.jsonText.includes('p%ZZw'))
+    assert.ok(!out.jsonText.includes('tok666'))
+
+    const parsed = JSON.parse(out.jsonText) as {
+      mcpServers: Record<string, { url?: string; args?: string[]; headers?: Record<string, string> }>
+    }
+    // URL 中包含 ${MCP_HOST} 时仍能正确脱敏查询参数并保留 ${MCP_HOST}
+    assert.equal(
+      parsed.mcpServers['ledger-sec'].url,
+      'https://${MCP_HOST}/sse?api_key=${API_KEY}&mode=live'
+    )
+    assert.equal(parsed.mcpServers['ledger-sec'].headers?.['X-Opaque-Field'], '${X_OPAQUE_FIELD}')
+    assert.equal(
+      parsed.mcpServers['ledger-sec'].headers?.['X-Custom-Header'],
+      'Bearer ${X_CUSTOM_HEADER}'
+    )
+    assert.equal(
+      parsed.mcpServers['malformed-url'].url,
+      'https://u:${MCP_URL_PASSWORD}@mcp.example.com/mcp?token=${TOKEN}'
+    )
+
+    // 冲突后缀不得抢占已选的 github-cursor；opencode::github-cursor 必须保留原名，cursor::github 应顺延为 github-cursor-2
+    assert.deepEqual(parsed.mcpServers['github'].args, ['a'])
+    assert.deepEqual(parsed.mcpServers['github-cursor'].args, ['c'])
+    assert.deepEqual(parsed.mcpServers['github-cursor-2'].args, ['b'])
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.mcpServers, '__proto__'), false)
+    assert.equal(out.conflicts.length, 1)
+    assert.ok(out.conflicts[0].includes('github-cursor-2'))
+  })
+})

@@ -269,6 +269,7 @@ let planToken = 0
 let installedToken = 0
 let backupsToken = 0
 let searchToken = 0
+let exportToken = 0
 let panelSignal: AbortSignal | null = null
 
 export function attachPanelSignal(signal: AbortSignal): void {
@@ -280,6 +281,7 @@ export function attachPanelSignal(signal: AbortSignal): void {
       installedToken += 1
       backupsToken += 1
       searchToken += 1
+      exportToken += 1
     },
     { once: true }
   )
@@ -315,11 +317,55 @@ export async function loadInstalled(): Promise<void> {
     if (!isPanelActive(sig) || token !== installedToken) return
     set(installedAtom, out)
     set(installedErrorAtom, null)
-    // 列表刷新后丢弃已不存在的导出勾选，避免生成时才报“条目不存在”
-    const validKeys = new Set(installedEntryKeys(out))
+    // 列表刷新后丢弃已不存在的导出勾选，并重新校验展开中的抽屉/确认状态
+    const entryByKey = new Map<string, InstalledMcpEntry>()
+    for (const agent of out.agents) {
+      for (const entry of agent.entries) {
+        entryByKey.set(entryKey(entry.agentId, entry.name), entry)
+      }
+    }
+    let selectionPruned = false
     update(exportSelectionAtom, (prev) => {
-      const next = prev.filter((key) => validKeys.has(key))
-      return next.length === prev.length ? prev : next
+      const next = prev.filter((key) => entryByKey.has(key))
+      if (next.length !== prev.length) {
+        selectionPruned = true
+        return next
+      }
+      return prev
+    })
+    if (selectionPruned) {
+      invalidateExportOutput()
+    }
+
+    const confirmKey = read(uninstallConfirmAtom)
+    if (confirmKey) {
+      const target = entryByKey.get(confirmKey)
+      if (!target || target.ownership === 'orca' || target.ownership === 'mcp-market-modified') {
+        set(uninstallConfirmAtom, null)
+      }
+    }
+    const driftKey = read(uninstallDriftAtom)
+    if (driftKey) {
+      const target = entryByKey.get(driftKey)
+      if (!target || target.ownership !== 'mcp-market-modified') {
+        set(uninstallDriftAtom, null)
+      }
+    }
+    update(updateDraftAtom, (prev) => (prev && !entryByKey.has(prev.key) ? null : prev))
+    update(syncDraftAtom, (prev) => {
+      if (!prev) return null
+      const current = entryByKey.get(prev.key)
+      if (!current) return null
+      if (current.ownership === prev.ownership) return prev
+      return {
+        ...prev,
+        ownership: current.ownership,
+        removeSource: current.ownership === 'orca' ? false : prev.removeSource,
+        forceRemoveSource:
+          current.ownership === 'orca' || current.ownership === 'mcp-market-modified'
+            ? false
+            : prev.forceRemoveSource
+      }
     })
   } catch (err) {
     if (!isPanelActive(sig) || token !== installedToken) return
@@ -545,6 +591,7 @@ export async function applyUpdate(draft: UpdateDraft): Promise<void> {
       toVersion: res.toVersion
     })
     if (res.updated) {
+      invalidateExportOutput()
       set(updateDraftAtom, null)
       // 更新成功后把该候选标记为已最新，避免顶部仍显示“有可用更新”
       update(updatesAtom, (prev) =>
@@ -595,6 +642,7 @@ export async function uninstallEntry(
     set(uninstallConfirmAtom, null)
     set(uninstallDriftAtom, null)
     if (res.removed) {
+      invalidateExportOutput()
       update(updateDraftAtom, (prev) => (prev && prev.key === key ? null : prev))
       update(updatesAtom, (prev) =>
         prev
@@ -629,6 +677,7 @@ export async function restoreBackup(backupId: string): Promise<void> {
   try {
     const res = await plugin.request('mcp.restoreBackup', { backupId })
     if (!isPanelActive(sig)) return
+    if (res.restored) invalidateExportOutput()
     set(restoreConfirmAtom, null)
     announceRestart(res.requiresRestartAgents, 'restore')
     set(restoreResultAtom, { backupId, status: 'restored' })
@@ -701,13 +750,18 @@ export function deploymentOf(
   return { agents: copies.map((copy) => copy.agentId), differs }
 }
 
-/** 与本卡片配置不同的其它 Agent 副本（“对齐差异副本”预置的目标）。 */
+/** 与本卡片配置不同的其它可写 Agent 副本（“对齐差异副本”预置的目标，自动跳过 Orca 托管冲突）。 */
 export function differingAgentsOf(
   data: ListInstalledOutput | null,
   entry: InstalledMcpEntry
 ): AgentId[] {
   return findCopies(data, entry.name)
-    .filter((copy) => copy.agentId !== entry.agentId && !sameConfig(copy, entry))
+    .filter(
+      (copy) =>
+        copy.agentId !== entry.agentId &&
+        copy.ownership !== 'orca' &&
+        !sameConfig(copy, entry)
+    )
     .map((copy) => copy.agentId)
 }
 
@@ -725,13 +779,16 @@ export function crossAgentStatusOf(
 
 // ---------------------------------------------------------------- 转换 / 同步
 
-/** 打开/收起某个条目的就地同步抽屉（同一时间只展开一个）。 */
+/** 打开/收起某个条目的就地同步抽屉（同一时间只展开一个，并收起冲突的卸载确认）。 */
 export function openSyncDrawer(entry: InstalledMcpEntry): void {
   const key = entryKey(entry.agentId, entry.name)
+  set(uninstallConfirmAtom, null)
+  set(uninstallDriftAtom, null)
   if (read(syncDraftAtom)?.key === key) {
     set(syncDraftAtom, null)
     return
   }
+  set(uninstallResultAtom, null)
   set(syncDraftAtom, {
     key,
     serverName: entry.name,
@@ -863,6 +920,9 @@ export async function runSync(draft: SyncDraft): Promise<void> {
     const res = await plugin.request('mcp.sync', input)
     if (!isPanelActive(sig)) return
     announceRestart(res.requiresRestartAgents, 'sync')
+    if (res.sourceRemoved || res.results.some((item) => item.status === 'installed')) {
+      invalidateExportOutput()
+    }
     if (res.sourceRemoved || res.sourceRemovalMessage) {
       set(syncNoticeAtom, {
         serverName: draft.serverName,
@@ -877,8 +937,21 @@ export async function runSync(draft: SyncDraft): Promise<void> {
         ? { ...prev, busy: false, result: res, error: null }
         : prev
     )
-    // 来源被移除后该卡片会消失，抽屉随之收起
-    if (res.sourceRemoved) set(syncDraftAtom, null)
+    // 来源被移除后该卡片会消失，抽屉随之收起并清理过期更新标记
+    if (res.sourceRemoved) {
+      set(syncDraftAtom, null)
+      update(updateDraftAtom, (prev) => (prev && prev.key === draft.key ? null : prev))
+      update(updatesAtom, (prev) =>
+        prev
+          ? {
+              ...prev,
+              candidates: prev.candidates.filter(
+                (c) => !(c.agentId === draft.fromAgentId && c.serverName === draft.serverName)
+              )
+            }
+          : prev
+      )
+    }
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
     if (!isPanelActive(sig)) return
@@ -903,18 +976,26 @@ export function installedEntryKeys(data: ListInstalledOutput | null): string[] {
   )
 }
 
+export function invalidateExportOutput(): void {
+  exportToken += 1
+  set(exportResultAtom, null)
+  set(exportErrorAtom, null)
+  set(exportSaveNoticeAtom, null)
+}
+
 export function toggleExportSelection(key: string, checked: boolean): void {
   update(exportSelectionAtom, (prev) => toggleInList(prev, key, checked))
+  invalidateExportOutput()
 }
 
 export function selectAllForExport(data: ListInstalledOutput | null): void {
   set(exportSelectionAtom, installedEntryKeys(data))
+  invalidateExportOutput()
 }
 
 export function clearExportSelection(): void {
   set(exportSelectionAtom, [])
-  set(exportResultAtom, null)
-  set(exportErrorAtom, null)
+  invalidateExportOutput()
 }
 
 /** 卡片上的“导出 JSON”：把该条目加入已选并展开生成器。 */
@@ -922,21 +1003,19 @@ export function exportSingleEntry(entry: InstalledMcpEntry): void {
   const key = entryKey(entry.agentId, entry.name)
   update(exportSelectionAtom, (prev) => toggleInList(prev, key, true))
   set(exportPanelOpenAtom, true)
-  set(exportResultAtom, null)
-  set(exportErrorAtom, null)
-  set(exportSaveNoticeAtom, null)
+  invalidateExportOutput()
 }
 
 export function setExportIncludeSecrets(includeSecrets: boolean): void {
   set(exportIncludeSecretsAtom, includeSecrets)
   // 勾选状态变化后旧结果已不准确，清空以免误导
-  set(exportResultAtom, null)
-  set(exportSaveNoticeAtom, null)
+  invalidateExportOutput()
 }
 
 /** 依据当前勾选调用 `mcp.exportGlobalJson`；过期的选择项会被自动忽略。 */
 export async function generateGlobalJson(data: ListInstalledOutput | null): Promise<void> {
   const sig = panelSignal
+  const token = ++exportToken
   const valid = new Set(installedEntryKeys(data))
   const selections = read(exportSelectionAtom).filter((key) => valid.has(key))
   if (selections.length === 0) {
@@ -950,20 +1029,22 @@ export async function generateGlobalJson(data: ListInstalledOutput | null): Prom
   try {
     const input: ExportGlobalJsonInput = {
       selections: selections.map((key) => {
-        const [agentId, serverName] = key.split('::')
+        const sep = key.indexOf('::')
+        const agentId = sep >= 0 ? key.slice(0, sep) : key
+        const serverName = sep >= 0 ? key.slice(sep + 2) : ''
         return { agentId: agentId as AgentId, serverName }
       }),
       includeSecrets: read(exportIncludeSecretsAtom)
     }
     const res = await plugin.request('mcp.exportGlobalJson', input)
-    if (!isPanelActive(sig)) return
+    if (!isPanelActive(sig) || token !== exportToken) return
     set(exportResultAtom, res)
   } catch (err) {
-    if (!isPanelActive(sig)) return
+    if (!isPanelActive(sig) || token !== exportToken) return
     set(exportErrorAtom, errorMessage(err))
     set(exportResultAtom, null)
   } finally {
-    if (isPanelActive(sig)) set(exportBusyAtom, false)
+    if (isPanelActive(sig) && token === exportToken) set(exportBusyAtom, false)
   }
 }
 
@@ -1412,6 +1493,9 @@ export async function submitInstall(draft: InstallerDraft): Promise<void> {
     update(installerAtom, (prev) =>
       prev && prev.id === draft.id ? { ...prev, installing: false, result } : prev
     )
+    if (result.requiresRestartAgents.length > 0) {
+      invalidateExportOutput()
+    }
     announceRestart(result.requiresRestartAgents, 'install')
     await Promise.all([loadInstalled(), loadBackups()])
   } catch (err) {
