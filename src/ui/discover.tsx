@@ -27,7 +27,9 @@ import type {
 } from '../protocol.ts'
 import { agentName, sourceLabel, translator, type Translate } from './i18n.ts'
 import {
+  closeInstaller,
   installedAtom,
+  installerAtom,
   openCatalogInstaller,
   openManualInstaller,
   resolveDefaultTargets,
@@ -40,6 +42,7 @@ import {
   searchSourceAtom,
   settingsAtom
 } from './state.ts'
+import { InstallerDrawer } from './installer.tsx'
 
 /** 排序/来源选项（双语标签在渲染期组装）。 */
 function sourceOptions(t: Translate): { value: string; label: string }[] {
@@ -63,6 +66,7 @@ function sortOptions(t: Translate): { value: string; label: string }[] {
 function resultCard(
   t: Translate,
   item: CatalogServerSummary,
+  isOpenHere: boolean,
   onInstall: () => void
 ): OrcaNode {
   const trust = item.trust
@@ -114,15 +118,23 @@ function resultCard(
           <Text size="xs" muted>{item.suggestedName}</Text>
         </Row>
         <Row gap="sm" align="center" wrap>
-          <Button size="xs" tone="accent" icon="download" onPress={onInstall}>
-            {t('配置安装', 'Install / configure')}
+          <Button
+            size="xs"
+            tone={isOpenHere ? 'neutral' : 'accent'}
+            variant={isOpenHere ? 'outline' : 'solid'}
+            icon={isOpenHere ? 'close' : 'download'}
+            onPress={isOpenHere ? closeInstaller : onInstall}
+          >
+            {isOpenHere
+              ? t('收起安装面板', 'Close installer')
+              : t('配置安装', 'Install / configure')}
           </Button>
           {repositoryUrl ? (
             <Button
               size="xs"
               variant="ghost"
               icon="open-external"
-              onPress={() => void shell.openExternal(repositoryUrl)}
+              onPress={() => void shell.openExternal(repositoryUrl).catch(() => {})}
             >
               {t('仓库', 'Repository')}
             </Button>
@@ -132,12 +144,14 @@ function resultCard(
               size="xs"
               variant="ghost"
               icon="link"
-              onPress={() => void shell.openExternal(websiteUrl)}
+              onPress={() => void shell.openExternal(websiteUrl).catch(() => {})}
             >
               {t('主页', 'Website')}
             </Button>
           ) : null}
         </Row>
+        {/* 直接在被点击卡片内部就地展开安装抽屉，避免滚到底部点击后抽屉开在视口上方 */}
+        {isOpenHere ? <InstallerDrawer /> : null}
       </Stack>
     </Box>
   )
@@ -147,6 +161,7 @@ function resultCard(
 function manualAddSection(
   t: Translate,
   targets: readonly AgentId[],
+  isManualOpen: boolean,
   onOpen: () => void
 ): OrcaNode {
   return (
@@ -171,10 +186,17 @@ function manualAddSection(
           )}
         </Text>
         <Row>
-          <Button size="xs" variant="outline" icon="add" onPress={onOpen}>
-            {t('打开手动添加', 'Open manual add')}
+          <Button
+            size="xs"
+            variant="outline"
+            icon={isManualOpen ? 'close' : 'add'}
+            onPress={isManualOpen ? closeInstaller : onOpen}
+          >
+            {isManualOpen ? t('收起手动添加', 'Close manual add') : t('打开手动添加', 'Open manual add')}
           </Button>
         </Row>
+        {/* 手动安装抽屉直接就地展开在按钮下方，保持当前视口可见 */}
+        {isManualOpen ? <InstallerDrawer /> : null}
       </Stack>
     </Collapsible>
   )
@@ -190,12 +212,17 @@ export function DiscoverTab(): OrcaNode {
   const error = read(searchErrorAtom)
   const installed = read(installedAtom)
   const settings: PluginSettings | null = read(settingsAtom)
+  const draft = read(installerAtom)
 
   const targets = resolveDefaultTargets(installed, settings)
   const policy = settings?.defaultConflictPolicy ?? 'skip'
   const run = (nextQuery: string, nextSource: SearchSourceFilter, nextSort: SortMode): void => {
     void runSearch(nextQuery, nextSource, nextSort)
   }
+  const items = result?.items ?? []
+  const draftMatchedInList =
+    draft?.mode === 'catalog' &&
+    items.some((item) => item.source === draft.source && item.sourceId === draft.sourceId)
 
   return (
     <Stack gap="md">
@@ -311,12 +338,18 @@ export function DiscoverTab(): OrcaNode {
         </Text>
       ) : null}
 
+      {draft?.mode === 'catalog' && !draftMatchedInList ? <InstallerDrawer /> : null}
+
       <Stack gap="sm">
-        {(result?.items ?? []).map((item) =>
-          resultCard(t, item, () => {
+        {items.map((item) => {
+          const isOpenHere =
+            draft?.mode === 'catalog' &&
+            draft.source === item.source &&
+            draft.sourceId === item.sourceId
+          return resultCard(t, item, isOpenHere, () => {
             void openCatalogInstaller(item, targets, policy)
           })
-        )}
+        })}
       </Stack>
 
       {result?.nextCursor ? (
@@ -329,6 +362,7 @@ export function DiscoverTab(): OrcaNode {
       {manualAddSection(
         t,
         targets,
+        draft?.mode === 'manual',
         () => {
           openManualInstaller(targets, policy)
         }

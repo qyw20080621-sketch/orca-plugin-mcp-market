@@ -625,3 +625,45 @@ test('uninstalling a server clears stale update markers and manual add plans wit
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
+
+test('installer drawer renders inline inside Discover card and Manual add section rather than above Tabs', async () => {
+  const { host } = makeHost()
+  const view = await mount(panel, { host })
+  await view.select({ role: 'tablist' }, 'discover')
+
+  // 点击第一个结果卡的 Install / configure：抽屉必须在被点卡片内就地展开（路径包含该卡片 key）
+  await view.press(button(view, 'Install / configure'))
+  const catalogHeading = view.find({ text: 'Configure install' })
+  assert.ok(catalogHeading, 'inline catalog drawer heading')
+  assert.match(
+    catalogHeading.path,
+    /official-registry-io\.github\.github\/github-mcp-server/,
+    'catalog drawer must render inline inside the clicked result card'
+  )
+  // 当前打开卡片的按钮切换为 Close installer
+  assert.ok(view.find({ role: 'button', text: 'Close installer' }))
+
+  // 切到 Installed 时显示紧凑提醒，点击 Return to installer 回到发现页
+  await view.select({ role: 'tablist' }, 'installed')
+  assert.ok(view.find({ text: /Install draft open:/ }))
+  await view.press(button(view, 'Return to installer'))
+  assert.ok(view.find({ text: 'Configure install' }))
+  await view.press(button(view, 'Close installer'))
+  assert.equal(view.find({ text: 'Configure install' }), null)
+
+  // 点击 Open manual add：手动添加抽屉必须在 Collapsible(Manual add) 内就地展开
+  const manuals = view.findAll({ type: 'Collapsible', label: 'Manual add' })
+  await view.toggle(manuals[0]!)
+  await view.press(button(view, 'Open manual add'))
+  const manualHeading = view.find({ text: 'Add MCP server manually' })
+  assert.ok(manualHeading, 'inline manual drawer heading')
+  assert.ok(
+    manualHeading.path.startsWith(`${manuals[0]!.path}/`),
+    `manual drawer (${manualHeading.path}) must render inside Manual add section (${manuals[0]!.path})`
+  )
+  await view.press(button(view, 'Close manual add'))
+  assert.equal(view.find({ text: 'Add MCP server manually' }), null)
+
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

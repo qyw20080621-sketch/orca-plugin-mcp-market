@@ -25,10 +25,12 @@ import {
   attachPanelSignal,
   browseCatalog,
   buildGlobalSnippet,
+  closeInstaller,
   dismissRestart,
   exportGlobalSnippet,
   exportNoticeAtom,
   installedAtom,
+  installerAtom,
   loadBackups,
   loadInstalled,
   loadSettings,
@@ -47,7 +49,6 @@ import {
 import { InstalledTab } from './ui/installed.tsx'
 import { DiscoverTab } from './ui/discover.tsx'
 import { SourcesTab } from './ui/sources.tsx'
-import { InstallerDrawer } from './ui/installer.tsx'
 
 /** 头部：标题、统计徽章、刷新与检查更新。 */
 function PanelHeader(): OrcaNode {
@@ -223,6 +224,7 @@ export function setup(ctx: PanelContext): void {
 export default function Panel(): OrcaNode {
   const t = translator()
   const tab = read(tabAtom)
+  const draft = read(installerAtom)
   const searched = read(searchAtom) !== null
   const query = read(searchQueryAtom)
   const source = read(searchSourceAtom)
@@ -234,7 +236,24 @@ export default function Panel(): OrcaNode {
     <Stack gap="md">
       <PanelHeader />
       <RestartBanner />
-      <InstallerDrawer />
+      {tab !== 'discover' && draft ? (
+        <Callout
+          tone="accent"
+          title={t(
+            `有一个未完成的安装配置：${draft.serverName || draft.title || t('手动添加', 'Manual add')}`,
+            `Install draft open: ${draft.serverName || draft.title || 'Manual add'}`
+          )}
+        >
+          <Row gap="sm" align="center" wrap>
+            <Button size="xs" tone="accent" onPress={() => set(tabAtom, 'discover')}>
+              {t('回到配置面板', 'Return to installer')}
+            </Button>
+            <Button size="xs" variant="ghost" onPress={closeInstaller}>
+              {t('关闭草稿', 'Dismiss draft')}
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
       {tab !== 'installed' && pending > 0 ? (
         <Callout
           tone="warning"
