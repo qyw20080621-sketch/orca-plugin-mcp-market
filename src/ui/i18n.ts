@@ -8,6 +8,7 @@ import type {
   BackupRecord,
   ConfigFormat,
   ConflictKind,
+  InstallResultItem,
   InstallPlanItem,
   McpServerConfigSpec,
   OwnershipKind,
@@ -183,6 +184,52 @@ export function sourceLabel(t: Translate, source: RegistrySource): string {
       return 'Smithery'
     case 'manual':
       return t('手动添加', 'Manually added')
+  }
+}
+
+/** 同名条目跨 Agent 的分布摘要（>= 2 个 Agent 时才显示）。 */
+export function deploymentSummaryText(
+  t: Translate,
+  agents: readonly AgentId[],
+  differs: boolean
+): string {
+  const names = agents.map(agentName)
+  const suffixZh = differs ? '（有差异）' : '（一致）'
+  const suffixEn = differs ? ' (differs)' : ' (identical)'
+  return t(
+    `分布：${names.join('、')}${suffixZh}`,
+    `Deployed: ${names.join(', ')}${suffixEn}`
+  )
+}
+
+/** 同步抽屉里目标 Agent 的跨 Agent 状态后缀。 */
+export function syncTargetStatusSuffix(
+  t: Translate,
+  status: 'source' | 'identical' | 'differs' | 'missing'
+): string {
+  switch (status) {
+    case 'source':
+      return t('（当前来源）', ' (Source)')
+    case 'identical':
+      return t('（已存在·一致）', ' (Installed · identical)')
+    case 'differs':
+      return t('（已存在·有差异）', ' (Installed · differs)')
+    case 'missing':
+      return t('（未安装）', ' (Not installed)')
+  }
+}
+
+/** `mcp.sync` 逐目标结果状态。 */
+export function syncStatusLabel(t: Translate, status: InstallResultItem['status']): string {
+  switch (status) {
+    case 'installed':
+      return t('已安装', 'Installed')
+    case 'skipped':
+      return t('已跳过', 'Skipped')
+    case 'blocked':
+      return t('已阻止', 'Blocked')
+    case 'failed':
+      return t('失败', 'Failed')
   }
 }
 

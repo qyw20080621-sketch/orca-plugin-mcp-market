@@ -13,9 +13,31 @@ import {
   Text
 } from 'orca'
 import type { OrcaNode } from 'orca'
-import { AGENT_IDS, type AgentId, type McpFieldDescriptor, type McpSecretFieldMode } from '../protocol.ts'
-import { agentName, envVarName, looksSecretKey, toggleInList, translator } from './i18n.ts'
-import { secretKeyOf, type DraftIssue, type PairDraft, type SecretDraft } from './state.ts'
+import {
+  AGENT_IDS,
+  type AgentId,
+  type InstalledMcpEntry,
+  type ListInstalledOutput,
+  type McpFieldDescriptor,
+  type McpSecretFieldMode
+} from '../protocol.ts'
+import {
+  agentName,
+  envVarName,
+  looksSecretKey,
+  syncTargetStatusSuffix,
+  toggleInList,
+  translator
+} from './i18n.ts'
+import {
+  crossAgentStatusOf,
+  secretKeyOf,
+  toggleSyncTarget,
+  type DraftIssue,
+  type PairDraft,
+  type SecretDraft,
+  type SyncDraft
+} from './state.ts'
 
 /** 本地校验问题 → 双语提示。 */
 export function issueText(t: (zh: string, en: string) => string, issue: DraftIssue): string {
@@ -164,6 +186,38 @@ export function renderAgentTargets(params: {
           }}
         />
       ))}
+    </Grid>
+  )
+}
+
+/**
+ * 转换 / 同步的目标 Agent 多选：每个 Agent 附带跨 Agent 状态
+ * （当前来源 / 已存在·一致 / 已存在·有差异 / 未安装）。
+ */
+export function renderSyncTargets(params: {
+  entry: InstalledMcpEntry
+  data: ListInstalledOutput | null
+  draft: SyncDraft
+  disabled?: boolean
+}): OrcaNode {
+  const t = translator()
+  return (
+    <Grid columns={2} gap="xs">
+      {AGENT_IDS.map((agentId) => {
+        const status = crossAgentStatusOf(params.data, params.entry, agentId)
+        const isSource = status === 'source'
+        return (
+          <Checkbox
+            key={agentId}
+            label={`${agentName(agentId)}${syncTargetStatusSuffix(t, status)}`}
+            checked={isSource || params.draft.targetAgents.includes(agentId)}
+            disabled={isSource || params.disabled}
+            onChange={(checked) => {
+              toggleSyncTarget(params.draft, agentId, checked)
+            }}
+          />
+        )
+      })}
     </Grid>
   )
 }

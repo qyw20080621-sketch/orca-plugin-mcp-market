@@ -4,17 +4,18 @@ import {
   backupsFixture,
   detailsFixture,
   emptyInstalledFixture,
-  installedFixture,
   planFixture,
   searchFixture,
   settingsFixture,
+  statefulInstalledMock,
   updatesFixture
 } from './fixtures.ts'
 
-/** 每个场景都用独立副本，避免场景之间互相污染。 */
+/** 每个场景都用独立的已安装状态副本，避免场景之间互相污染。 */
 function mockRequests() {
   return {
-    'mcp.listInstalled': installedFixture(),
+    // 有状态：mcp.sync / mcp.exportGlobalJson 读取并改动这份列表
+    ...statefulInstalledMock(),
     'mcp.getSettings': settingsFixture,
     'mcp.listBackups': { backups: backupsFixture() },
     'mcp.search': searchFixture(),
@@ -32,6 +33,17 @@ function onTab(tab: 'installed' | 'discover' | 'sources') {
 export default defineCheck({
   installed: {
     requests: mockRequests()
+  },
+  // v0.2.0：全局 mcpServers JSON 生成器展开 + 预勾选（持久化 atom 驱动）
+  'global-json': {
+    requests: mockRequests(),
+    persisted: {
+      plugin: {
+        'mcp-market:tab': 'installed',
+        'mcp-market:export-panel-open': true,
+        'mcp-market:export-selection': ['codex::github', 'cursor::handwritten-sse', 'copilot::exa']
+      }
+    }
   },
   discover: {
     requests: mockRequests(),

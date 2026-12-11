@@ -9,23 +9,29 @@ import {
   type CatalogTransportOption,
   type CheckUpdatesOutput,
   type ConflictPolicy,
+  type ExportGlobalJsonInput,
+  type ExportGlobalJsonOutput,
   type InstallOutput,
   type InstallPayload,
+  type InstalledMcpEntry,
   type ListInstalledOutput,
   type McpFieldDescriptor,
   type McpMutationKind,
   type McpSecretFieldMode,
   type McpSecretInput,
   type McpServerConfigSpec,
+  type OwnershipKind,
   type PlanInstallOutput,
   type PluginSettings,
   type SearchOutput,
   type SearchSourceFilter,
   type SortMode,
+  type SyncInput,
+  type SyncOutput,
   type TransportKind,
   type UpdateCandidate
 } from '../protocol.ts'
-import { envVarName, looksSecretKey, splitArgs } from './i18n.ts'
+import { envVarName, looksSecretKey, splitArgs, toggleInList } from './i18n.ts'
 
 export type PanelTab = 'installed' | 'discover' | 'sources'
 
@@ -126,6 +132,43 @@ export interface RestartNotice {
   kind: McpMutationKind | 'session'
 }
 
+/** 跨 Agent「转换 / 同步」抽屉：来源条目 + 目标选择 + 冲突策略 + 可选迁移。 */
+export interface SyncDraft {
+  key: string
+  serverName: string
+  fromAgentId: AgentId
+  ownership: OwnershipKind
+  targetAgents: AgentId[]
+  conflictPolicy: ConflictPolicy
+  renameTo: string
+  /** 转换后移除来源条目（迁移），默认关闭 */
+  removeSource: boolean
+  /** 来源条目已漂移（mcp-market-modified）时必须显式勾选才允许迁移 */
+  forceRemoveSource: boolean
+  busy: boolean
+  result: SyncOutput | null
+  error: string | null
+}
+
+/** 某个 Agent 上是否已存在同名条目、配置是否一致。 */
+export type SyncTargetStatus = 'source' | 'identical' | 'differs' | 'missing'
+
+/** 同名条目在多个 Agent 上的分布（用于卡片上的紧凑摘要）。 */
+export interface DeploymentInfo {
+  agents: AgentId[]
+  /** 至少一份副本与其它副本配置不同 */
+  differs: boolean
+}
+
+/** 迁移成功后面板级保留的来源反馈：来源卡片会从列表中消失，必须在此回声。 */
+export interface SyncSourceNotice {
+  serverName: string
+  fromAgentId: AgentId
+  removed: boolean
+  backupId: string | null
+  message: string | null
+}
+
 export function entryKey(agentId: AgentId, serverName: string): string {
   return `${agentId}::${serverName}`
 }
@@ -191,6 +234,31 @@ export const restoreConfirmAtom = atom<string | null>(null)
 export const restoreBusyAtom = atom<string | null>(null)
 export const restoreResultAtom = atom<RestoreResult | null>(null)
 
+// ---------------------------------------------------------------- 转换 / 同步
+
+export const syncDraftAtom = atom<SyncDraft | null>(null)
+/** 迁移成功后来源条目消失，反馈必须保留在面板级 */
+export const syncNoticeAtom = atom<SyncSourceNotice | null>(null)
+
+// ---------------------------------------------------------------- 全局 mcpServers JSON
+
+/** 多选导出集合：键为 `${agentId}::${serverName}` */
+export const exportSelectionAtom = atom<string[]>('mcp-market:export-selection', [], {
+  persist: 'plugin'
+})
+export const exportIncludeSecretsAtom = atom<boolean>(
+  'mcp-market:export-include-secrets',
+  false,
+  { persist: 'plugin' }
+)
+export const exportPanelOpenAtom = atom<boolean>('mcp-market:export-panel-open', false, {
+  persist: 'plugin'
+})
+export const exportResultAtom = atom<ExportGlobalJsonOutput | null>(null)
+export const exportBusyAtom = atom(false)
+export const exportErrorAtom = atom<string | null>(null)
+export const exportSaveNoticeAtom = atom<'saved' | 'cancelled' | 'failed' | null>(null)
+
 // ---------------------------------------------------------------- 安装草稿
 
 export const installerAtom = atom<InstallerDraft | null>(null)
@@ -247,6 +315,12 @@ export async function loadInstalled(): Promise<void> {
     if (!isPanelActive(sig) || token !== installedToken) return
     set(installedAtom, out)
     set(installedErrorAtom, null)
+    // 列表刷新后丢弃已不存在的导出勾选，避免生成时才报“条目不存在”
+    const validKeys = new Set(installedEntryKeys(out))
+    update(exportSelectionAtom, (prev) => {
+      const next = prev.filter((key) => validKeys.has(key))
+      return next.length === prev.length ? prev : next
+    })
   } catch (err) {
     if (!isPanelActive(sig) || token !== installedToken) return
     set(installedErrorAtom, errorMessage(err))
@@ -579,6 +653,332 @@ export function announceRestart(agents: readonly AgentId[], kind: McpMutationKin
 
 export function dismissRestart(): void {
   set(restartAtom, null)
+}
+
+// ---------------------------------------------------------------- 跨 Agent 分布
+
+/** 稳定键序的 JSON：用于对照组内配置是否一致。 */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record)
+      .sort()
+      .filter((key) => record[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(',')}}`
+  }
+  return JSON.stringify(value ?? null)
+}
+
+/** 两份配置是否一致：双方都有指纹时比较指纹，任一缺失时退回 JSON 比较（兼容 fixtures）。 */
+export function sameConfig(a: InstalledMcpEntry, b: InstalledMcpEntry): boolean {
+  if (a.configFingerprint && b.configFingerprint) {
+    return a.configFingerprint === b.configFingerprint
+  }
+  return canonicalJson(a.config) === canonicalJson(b.config)
+}
+
+/** 按 AGENT_IDS 顺序找出所有 Agent 上的同名条目。 */
+export function findCopies(
+  data: ListInstalledOutput | null,
+  serverName: string
+): InstalledMcpEntry[] {
+  const copies = (data?.agents ?? []).flatMap((agent) =>
+    agent.entries.filter((entry) => entry.name === serverName)
+  )
+  return copies.sort((a, b) => AGENT_IDS.indexOf(a.agentId) - AGENT_IDS.indexOf(b.agentId))
+}
+
+/** 卡片上的分布摘要：>= 2 个 Agent 才有意义。 */
+export function deploymentOf(
+  data: ListInstalledOutput | null,
+  entry: InstalledMcpEntry
+): DeploymentInfo {
+  const copies = findCopies(data, entry.name)
+  const [first] = copies
+  const differs = first ? copies.some((copy) => !sameConfig(copy, first)) : false
+  return { agents: copies.map((copy) => copy.agentId), differs }
+}
+
+/** 与本卡片配置不同的其它 Agent 副本（“对齐差异副本”预置的目标）。 */
+export function differingAgentsOf(
+  data: ListInstalledOutput | null,
+  entry: InstalledMcpEntry
+): AgentId[] {
+  return findCopies(data, entry.name)
+    .filter((copy) => copy.agentId !== entry.agentId && !sameConfig(copy, entry))
+    .map((copy) => copy.agentId)
+}
+
+/** 目标 Agent 上的跨 Agent 状态：来源自身 / 已存在一致 / 已存在有差异 / 未安装。 */
+export function crossAgentStatusOf(
+  data: ListInstalledOutput | null,
+  entry: InstalledMcpEntry,
+  agentId: AgentId
+): SyncTargetStatus {
+  if (agentId === entry.agentId) return 'source'
+  const copy = findCopies(data, entry.name).find((item) => item.agentId === agentId)
+  if (!copy) return 'missing'
+  return sameConfig(copy, entry) ? 'identical' : 'differs'
+}
+
+// ---------------------------------------------------------------- 转换 / 同步
+
+/** 打开/收起某个条目的就地同步抽屉（同一时间只展开一个）。 */
+export function openSyncDrawer(entry: InstalledMcpEntry): void {
+  const key = entryKey(entry.agentId, entry.name)
+  if (read(syncDraftAtom)?.key === key) {
+    set(syncDraftAtom, null)
+    return
+  }
+  set(syncDraftAtom, {
+    key,
+    serverName: entry.name,
+    fromAgentId: entry.agentId,
+    ownership: entry.ownership,
+    targetAgents: [],
+    conflictPolicy: 'skip',
+    renameTo: '',
+    removeSource: false,
+    forceRemoveSource: false,
+    busy: false,
+    result: null,
+    error: null
+  })
+}
+
+export function closeSyncDrawer(): void {
+  set(syncDraftAtom, null)
+}
+
+function patchSyncDraft(draft: SyncDraft, patch: Partial<SyncDraft>): void {
+  update(syncDraftAtom, (prev) =>
+    prev && prev.key === draft.key ? { ...prev, ...patch, result: null, error: null } : prev
+  )
+}
+
+export function toggleSyncTarget(draft: SyncDraft, agentId: AgentId, checked: boolean): void {
+  if (agentId === draft.fromAgentId) return
+  update(syncDraftAtom, (prev) =>
+    prev && prev.key === draft.key
+      ? {
+          ...prev,
+          targetAgents: toggleInList(prev.targetAgents, agentId, checked),
+          result: null,
+          error: null
+        }
+      : prev
+  )
+}
+
+export function applySyncPreset(
+  draft: SyncDraft,
+  preset: 'all' | 'align' | 'clear',
+  differing: readonly AgentId[]
+): void {
+  if (preset === 'clear') {
+    patchSyncDraft(draft, { targetAgents: [] })
+    return
+  }
+  if (preset === 'all') {
+    patchSyncDraft(draft, {
+      targetAgents: AGENT_IDS.filter((agentId) => agentId !== draft.fromAgentId)
+    })
+    return
+  }
+  patchSyncDraft(draft, {
+    targetAgents: differing.filter((agentId) => agentId !== draft.fromAgentId),
+    conflictPolicy: 'overwrite'
+  })
+}
+
+export function setSyncPolicy(draft: SyncDraft, policy: ConflictPolicy): void {
+  patchSyncDraft(draft, { conflictPolicy: policy })
+}
+
+export function setSyncRenameTo(draft: SyncDraft, renameTo: string): void {
+  patchSyncDraft(draft, { renameTo })
+}
+
+export function setSyncRemoveSource(draft: SyncDraft, removeSource: boolean): void {
+  patchSyncDraft(draft, {
+    removeSource,
+    forceRemoveSource: removeSource ? draft.forceRemoveSource : false
+  })
+}
+
+export function setSyncForceRemoveSource(draft: SyncDraft, forceRemoveSource: boolean): void {
+  patchSyncDraft(draft, { forceRemoveSource })
+}
+
+/** 迁移被修改过的来源条目时必须显式覆盖漂移保护。 */
+export function syncMoveBlocked(draft: SyncDraft): boolean {
+  if (!draft.removeSource) return false
+  if (draft.ownership === 'orca') return true
+  return draft.ownership === 'mcp-market-modified' && !draft.forceRemoveSource
+}
+
+/** 执行 `mcp.sync`：逐目标结果 + 来源迁移反馈 + 重启提示，成功后刷新列表。 */
+export async function runSync(draft: SyncDraft): Promise<void> {
+  const sig = panelSignal
+  const targets = draft.targetAgents.filter((agentId) => agentId !== draft.fromAgentId)
+  if (targets.length === 0) {
+    update(syncDraftAtom, (prev) =>
+      prev && prev.key === draft.key
+        ? { ...prev, error: '至少选择一个目标 Agent / Select at least one target agent' }
+        : prev
+    )
+    return
+  }
+  if (syncMoveBlocked(draft)) {
+    update(syncDraftAtom, (prev) =>
+      prev && prev.key === draft.key
+        ? {
+            ...prev,
+            error:
+              draft.ownership === 'orca'
+                ? 'Orca 托管条目只能复制，不能迁移 / Orca-managed entries can only be copied'
+                : '来源条目已修改，请勾选强制迁移 / Check “Force move” first'
+          }
+        : prev
+    )
+    return
+  }
+
+  update(syncDraftAtom, (prev) =>
+    prev && prev.key === draft.key ? { ...prev, busy: true, error: null, result: null } : prev
+  )
+  try {
+    const renameTo = draft.renameTo.trim()
+    const input: SyncInput = {
+      fromAgentId: draft.fromAgentId,
+      serverName: draft.serverName,
+      targetAgents: targets,
+      conflictPolicy: draft.conflictPolicy,
+      ...(draft.conflictPolicy === 'rename' && renameTo ? { renameTo } : {}),
+      ...(draft.removeSource ? { removeSource: true } : {}),
+      ...(draft.removeSource && draft.forceRemoveSource ? { forceRemoveSource: true } : {})
+    }
+    const res = await plugin.request('mcp.sync', input)
+    if (!isPanelActive(sig)) return
+    announceRestart(res.requiresRestartAgents, 'sync')
+    if (res.sourceRemoved || res.sourceRemovalMessage) {
+      set(syncNoticeAtom, {
+        serverName: draft.serverName,
+        fromAgentId: draft.fromAgentId,
+        removed: res.sourceRemoved,
+        backupId: res.sourceBackupId,
+        message: res.sourceRemovalMessage
+      })
+    }
+    update(syncDraftAtom, (prev) =>
+      prev && prev.key === draft.key
+        ? { ...prev, busy: false, result: res, error: null }
+        : prev
+    )
+    // 来源被移除后该卡片会消失，抽屉随之收起
+    if (res.sourceRemoved) set(syncDraftAtom, null)
+    await Promise.all([loadInstalled(), loadBackups()])
+  } catch (err) {
+    if (!isPanelActive(sig)) return
+    update(syncDraftAtom, (prev) =>
+      prev && prev.key === draft.key
+        ? { ...prev, busy: false, error: errorMessage(err), result: null }
+        : prev
+    )
+  }
+}
+
+export function dismissSyncNotice(): void {
+  set(syncNoticeAtom, null)
+}
+
+// ---------------------------------------------------------------- 全局 mcpServers JSON 生成
+
+/** 当前列表里所有已安装条目的选择键。 */
+export function installedEntryKeys(data: ListInstalledOutput | null): string[] {
+  return (data?.agents ?? []).flatMap((agent) =>
+    agent.entries.map((entry) => entryKey(entry.agentId, entry.name))
+  )
+}
+
+export function toggleExportSelection(key: string, checked: boolean): void {
+  update(exportSelectionAtom, (prev) => toggleInList(prev, key, checked))
+}
+
+export function selectAllForExport(data: ListInstalledOutput | null): void {
+  set(exportSelectionAtom, installedEntryKeys(data))
+}
+
+export function clearExportSelection(): void {
+  set(exportSelectionAtom, [])
+  set(exportResultAtom, null)
+  set(exportErrorAtom, null)
+}
+
+/** 卡片上的“导出 JSON”：把该条目加入已选并展开生成器。 */
+export function exportSingleEntry(entry: InstalledMcpEntry): void {
+  const key = entryKey(entry.agentId, entry.name)
+  update(exportSelectionAtom, (prev) => toggleInList(prev, key, true))
+  set(exportPanelOpenAtom, true)
+  set(exportResultAtom, null)
+  set(exportErrorAtom, null)
+  set(exportSaveNoticeAtom, null)
+}
+
+export function setExportIncludeSecrets(includeSecrets: boolean): void {
+  set(exportIncludeSecretsAtom, includeSecrets)
+  // 勾选状态变化后旧结果已不准确，清空以免误导
+  set(exportResultAtom, null)
+  set(exportSaveNoticeAtom, null)
+}
+
+/** 依据当前勾选调用 `mcp.exportGlobalJson`；过期的选择项会被自动忽略。 */
+export async function generateGlobalJson(data: ListInstalledOutput | null): Promise<void> {
+  const sig = panelSignal
+  const valid = new Set(installedEntryKeys(data))
+  const selections = read(exportSelectionAtom).filter((key) => valid.has(key))
+  if (selections.length === 0) {
+    set(exportResultAtom, null)
+    set(exportErrorAtom, '请先勾选至少一个已安装条目 / Select at least one installed entry')
+    return
+  }
+  set(exportBusyAtom, true)
+  set(exportErrorAtom, null)
+  set(exportSaveNoticeAtom, null)
+  try {
+    const input: ExportGlobalJsonInput = {
+      selections: selections.map((key) => {
+        const [agentId, serverName] = key.split('::')
+        return { agentId: agentId as AgentId, serverName }
+      }),
+      includeSecrets: read(exportIncludeSecretsAtom)
+    }
+    const res = await plugin.request('mcp.exportGlobalJson', input)
+    if (!isPanelActive(sig)) return
+    set(exportResultAtom, res)
+  } catch (err) {
+    if (!isPanelActive(sig)) return
+    set(exportErrorAtom, errorMessage(err))
+    set(exportResultAtom, null)
+  } finally {
+    if (isPanelActive(sig)) set(exportBusyAtom, false)
+  }
+}
+
+/** 把生成结果交给 Orca 的保存对话框（需要一次点击手势）。 */
+export async function saveGlobalJson(jsonText: string): Promise<void> {
+  try {
+    const res = await files.saveAs({
+      suggestedName: 'orca-global-mcp.json',
+      mimeType: 'application/json',
+      data: jsonText
+    })
+    set(exportSaveNoticeAtom, res.status === 'saved' ? 'saved' : 'cancelled')
+  } catch {
+    set(exportSaveNoticeAtom, 'failed')
+  }
 }
 
 // ---------------------------------------------------------------- P2 全局片段导出

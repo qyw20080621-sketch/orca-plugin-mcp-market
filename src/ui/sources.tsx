@@ -225,8 +225,8 @@ export function SourcesTab(): OrcaNode {
       <Card
         title={t('备份与恢复', 'Backups')}
         description={t(
-          '每次安装 / 覆盖 / 更新 / 卸载前都会自动生成配置文件快照',
-          'A config snapshot is taken before every install, overwrite, update and uninstall'
+          '每次安装 / 覆盖 / 更新 / 卸载 / 同步 / 迁移前都会自动生成配置文件快照',
+          'A config snapshot is taken before every install, overwrite, update, uninstall, sync and move'
         )}
       >
         <Stack gap="sm">

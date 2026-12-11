@@ -1,12 +1,18 @@
-// 已安装页：8 个 Agent 分组、归属徽章、卸载（含漂移强制）与更新差异确认。
+// 已安装页：8 个 Agent 分组、归属徽章、卸载（含手动快照确认 / 漂移强制）、
+// 就地「转换 / 同步」抽屉、多选全局 mcpServers JSON 生成与更新差异确认。
 import {
   Badge,
   Box,
   Button,
   Callout,
+  Checkbox,
+  CodeView,
   Collapsible,
   EmptyState,
+  IconButton,
+  Input,
   Row,
+  Select,
   Separator,
   Spinner,
   Stack,
@@ -21,31 +27,63 @@ import type {
   AgentId,
   AgentInstallScanResult,
   InstalledMcpEntry,
+  ListInstalledOutput,
   UpdateCandidate
 } from '../protocol.ts'
 import {
   agentName,
   configText,
+  deploymentSummaryText,
   formatLabel,
   ownershipLabel,
   ownershipTone,
   sourceLabel,
+  syncStatusLabel,
   translator,
   type Translate
 } from './i18n.ts'
-import { issueText, renderSecretFields } from './forms.tsx'
+import { issueText, renderSecretFields, renderSyncTargets } from './forms.tsx'
 import {
   applyUpdate,
+  applySyncPreset,
+  clearExportSelection,
   closeUpdateDiff,
+  closeSyncDrawer,
+  deploymentOf,
+  differingAgentsOf,
+  dismissSyncNotice,
   entryKey,
+  exportBusyAtom,
+  exportErrorAtom,
+  exportIncludeSecretsAtom,
+  exportPanelOpenAtom,
+  exportResultAtom,
+  exportSaveNoticeAtom,
+  exportSelectionAtom,
+  exportSingleEntry,
+  generateGlobalJson,
+  installedEntryKeys,
   installedAtom,
   installedErrorAtom,
   installedLoadingAtom,
   loadInstalled,
   openUpdateDiff,
+  openSyncDrawer,
   patchUpdateSecrets,
   runCheckUpdates,
+  runSync,
+  saveGlobalJson,
+  selectAllForExport,
+  setExportIncludeSecrets,
+  setSyncForceRemoveSource,
+  setSyncPolicy,
+  setSyncRemoveSource,
+  setSyncRenameTo,
   showEmptyAtom,
+  syncDraftAtom,
+  syncMoveBlocked,
+  syncNoticeAtom,
+  toggleExportSelection,
   uninstallBusyAtom,
   uninstallConfirmAtom,
   uninstallDriftAtom,
@@ -57,6 +95,8 @@ import {
   updatesAtom,
   updatesErrorAtom,
   updatesLoadingAtom,
+  type DeploymentInfo,
+  type SyncDraft,
   type UninstallResult,
   type UpdateDraft,
   type UpdateResult
@@ -84,6 +124,224 @@ function uninstallResultText(t: Translate, result: UninstallResult): string {
     return result.reason ?? t('未做变更', 'No change was made')
   }
   return result.message ?? t('卸载失败', 'Uninstall failed')
+}
+
+/** 同名条目跨 Agent 的紧凑分布摘要（>= 2 个 Agent 时显示）。 */
+function deploymentLine(t: Translate, deployment: DeploymentInfo): OrcaNode {
+  if (deployment.agents.length < 2) return null
+  return (
+    <Text size="xs" muted>
+      {deploymentSummaryText(t, deployment.agents, deployment.differs)}
+    </Text>
+  )
+}
+
+/** 就地「转换 / 同步」抽屉：预置、跨 Agent 状态、冲突策略、可选迁移与逐目标结果。 */
+function syncDrawer(params: {
+  t: Translate
+  entry: InstalledMcpEntry
+  data: ListInstalledOutput | null
+  draft: SyncDraft
+}): OrcaNode {
+  const { t, entry, data, draft } = params
+  const differing = differingAgentsOf(data, entry)
+  const orcaManaged = entry.ownership === 'orca'
+  const driftGate = draft.removeSource && entry.ownership === 'mcp-market-modified'
+  const blocked = syncMoveBlocked(draft)
+  const canSubmit = !draft.busy && draft.targetAgents.length > 0 && !blocked
+  const result = draft.result
+
+  return (
+    <Box border background="muted" padding="sm" radius="sm">
+      <Stack gap="xs">
+        <Row gap="xs" align="center" justify="between" wrap>
+          <Text weight="semibold" size="sm">
+            {t('转换 / 同步', 'Convert / Sync')}
+          </Text>
+          <IconButton
+            icon="close"
+            label={t('关闭同步面板', 'Close sync drawer')}
+            onPress={closeSyncDrawer}
+          />
+        </Row>
+        <Text size="xs" muted>
+          {t(
+            `来源：${agentName(entry.agentId)} · ${entry.name}。选择要写入的 Agent；已存在的同名条目按冲突策略处理。`,
+            `Source: ${agentName(entry.agentId)} · ${entry.name}. Choose the agents to write into; existing copies follow the conflict policy.`
+          )}
+        </Text>
+
+        <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="layers"
+            disabled={draft.busy}
+            onPress={() => {
+              applySyncPreset(draft, 'all', differing)
+            }}
+          >
+            {t('分发到全部 8 个 Agent', 'All 8 Agents')}
+          </Button>
+          {differing.length > 0 ? (
+            <Button
+              size="xs"
+              variant="outline"
+              icon="refresh"
+              disabled={draft.busy}
+              onPress={() => {
+                applySyncPreset(draft, 'align', differing)
+              }}
+            >
+              {t('对齐差异副本', 'Align differing copies')}
+            </Button>
+          ) : null}
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={draft.busy}
+            onPress={() => {
+              applySyncPreset(draft, 'clear', differing)
+            }}
+          >
+            {t('清空选择', 'Clear')}
+          </Button>
+        </Row>
+
+        {renderSyncTargets({ entry, data, draft, disabled: draft.busy })}
+
+        <Select
+          label={t('同步冲突策略', 'Sync conflict policy')}
+          value={draft.conflictPolicy}
+          options={[
+            { value: 'skip', label: t('跳过已存在的条目', 'Skip existing copies') },
+            { value: 'rename', label: t('另起名写入', 'Write under a new name') },
+            { value: 'overwrite', label: t('备份后覆盖', 'Overwrite after backup') }
+          ]}
+          disabled={draft.busy}
+          onChange={(value) => {
+            setSyncPolicy(draft, value as SyncDraft['conflictPolicy'])
+          }}
+        />
+        {draft.conflictPolicy === 'rename' ? (
+          <Input
+            label={t('新名称（可选）', 'New name (optional)')}
+            placeholder={`${entry.name}-2`}
+            value={draft.renameTo}
+            disabled={draft.busy}
+            onChange={(value) => {
+              setSyncRenameTo(draft, value)
+            }}
+          />
+        ) : null}
+
+        <Checkbox
+          label={t(
+            '转换后移除原条目（迁移，自动备份原配置文件）',
+            'Remove original after transfer (Move, auto-backed up)'
+          )}
+          checked={draft.removeSource}
+          disabled={orcaManaged || draft.busy}
+          onChange={(checked) => {
+            setSyncRemoveSource(draft, checked)
+          }}
+        />
+        {orcaManaged ? (
+          <Text size="xs" muted>
+            {t(
+              'Orca 全局托管的条目只能复制到其它 Agent，不能迁移移除。',
+              'Orca-managed entries can only be copied to another agent, never moved.'
+            )}
+          </Text>
+        ) : null}
+
+        {driftGate ? (
+          <Callout
+            tone="warning"
+            title={t('来源条目已被本地修改', 'The source entry changed locally')}
+          >
+            <Stack gap="xs">
+              <Text size="xs">
+                {t(
+                  '迁移会移除来源条目，但该条目已偏离托管配置（哈希漂移）。请先显式确认强制迁移。',
+                  'A move removes the source entry, but it drifted from the managed config. Confirm the forced move first.'
+                )}
+              </Text>
+              <Checkbox
+                label={t(
+                  '强制迁移已修改的原条目',
+                  'Force move modified original'
+                )}
+                checked={draft.forceRemoveSource}
+                disabled={draft.busy}
+                onChange={(checked) => {
+                  setSyncForceRemoveSource(draft, checked)
+                }}
+              />
+            </Stack>
+          </Callout>
+        ) : null}
+
+        <Row gap="xs" align="center" wrap justify="between">
+          <Row gap="xs" align="center" wrap>
+            <Button
+              size="xs"
+              tone="accent"
+              icon="check"
+              disabled={!canSubmit}
+              onPress={() => void runSync(draft)}
+            >
+              {draft.busy ? t('同步中…', 'Syncing…') : t('执行转换', 'Run sync')}
+            </Button>
+            <Text size="xs" muted>
+              {t(`已选 ${draft.targetAgents.length} 个目标`, `${draft.targetAgents.length} targets selected`)}
+            </Text>
+          </Row>
+        </Row>
+
+        {draft.error ? (
+          <Text size="xs" tone="danger">
+            {draft.error}
+          </Text>
+        ) : null}
+
+        {result ? (
+          <Stack gap="xs">
+            <Table
+              label={t('同步结果', 'Sync results')}
+              columns={[
+                { key: 'agent', label: t('目标 Agent', 'Target agent'), width: 'sm' },
+                { key: 'status', label: t('结果', 'Result') },
+                { key: 'backup', label: t('备份', 'Backup'), width: 'sm' }
+              ]}
+              rows={result.results.map((item, index) => ({
+                key: `${item.agentId}-${index}`,
+                cells: {
+                  agent: agentName(item.agentId),
+                  status: `${syncStatusLabel(t, item.status)}${item.error ? ` · ${clip(item.error, 48)}` : ''}`,
+                  backup: item.backupId ?? '-'
+                }
+              }))}
+              maxHeight="md"
+            />
+            {result.sourceRemoved ? (
+              <Text size="xs" tone="success">
+                {t(
+                  `已移除来源条目${result.sourceBackupId ? `（备份 ${result.sourceBackupId}）` : ''}`,
+                  `Source entry removed${result.sourceBackupId ? ` (backup ${result.sourceBackupId})` : ''}`
+                )}
+              </Text>
+            ) : null}
+            {result.sourceRemovalMessage ? (
+              <Text size="xs" tone="warning">
+                {result.sourceRemovalMessage}
+              </Text>
+            ) : null}
+          </Stack>
+        ) : null}
+      </Stack>
+    </Box>
+  )
 }
 
 /** 更新差异视图：版本对比 + 每个 UpdateDiffField + 可能的敏感字段 + 确认按钮。 */
@@ -160,10 +418,11 @@ function updateDiffView(
   )
 }
 
-/** 单个已安装条目：归属、运行摘要、卸载与更新入口。 */
+/** 单个已安装条目：归属、跨 Agent 分布、卸载（含手动快照确认）、转换 / 同步与更新入口。 */
 function installedEntry(params: {
   t: Translate
   entry: InstalledMcpEntry
+  data: ListInstalledOutput | null
   updateCandidate: UpdateCandidate | null
   confirmOpen: boolean
   driftOpen: boolean
@@ -172,14 +431,20 @@ function installedEntry(params: {
   updateDraft: UpdateDraft | null
   updateResult: UpdateResult | null
   updateBusy: boolean
+  sync: SyncDraft | null
+  exportSelected: boolean
 }): OrcaNode {
   const { t, entry, updateCandidate } = params
   const key = entryKey(entry.agentId, entry.name)
   const managed = entry.ownership === 'mcp-market'
   const modified = entry.ownership === 'mcp-market-modified'
-  const uninstallable = managed || modified
+  const manual = entry.ownership === 'manual'
+  // manual 条目现在允许卸载，但必须先在抽屉内确认（会生成完整快照备份）；orca 始终只读
+  const uninstallable = managed || modified || manual
   const result = params.uninstallResult?.key === key ? params.uninstallResult : null
   const diffOpen = params.updateDraft?.key === key
+  const syncOpen = params.sync?.key === key
+  const deployment = deploymentOf(params.data, entry)
 
   return (
     <Box key={key} border background="card" padding="sm" radius="sm">
@@ -196,6 +461,7 @@ function installedEntry(params: {
             <Badge tone="accent">{t('有可用更新', 'Update available')}</Badge>
           ) : null}
         </Row>
+        {deploymentLine(t, deployment)}
         <Text size="xs" muted truncate>
           {configText(entry.config)}
         </Text>
@@ -207,6 +473,14 @@ function installedEntry(params: {
           ) : null}
         </Row>
         <Row gap="xs" align="center" wrap>
+          <Checkbox
+            key={key}
+            label={t(`选择 ${entry.name}`, `Select ${entry.name}`)}
+            checked={params.exportSelected}
+            onChange={(checked) => {
+              toggleExportSelection(key, checked)
+            }}
+          />
           <Button
             size="xs"
             variant="outline"
@@ -215,10 +489,13 @@ function installedEntry(params: {
             tooltip={
               uninstallable
                 ? undefined
-                : t('仅可卸载由 MCP Market 管理的条目', 'Only MCP Market-managed entries can be uninstalled')
+                : t(
+                    'Orca 全局托管的条目由 Orca 维护，此处只读',
+                    'Orca-managed entries are owned by Orca and stay read-only here'
+                  )
             }
             onPress={() => {
-              if (managed) {
+              if (uninstallable && !modified) {
                 set(uninstallDriftAtom, null)
                 set(uninstallConfirmAtom, params.confirmOpen ? null : key)
               } else if (modified) {
@@ -228,6 +505,26 @@ function installedEntry(params: {
             }}
           >
             {t('卸载', 'Uninstall')}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="refresh"
+            onPress={() => {
+              openSyncDrawer(entry)
+            }}
+          >
+            {t('转换 / 同步', 'Convert / Sync')}
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="code"
+            onPress={() => {
+              exportSingleEntry(entry)
+            }}
+          >
+            {t('导出 JSON', 'Export JSON')}
           </Button>
           {updateCandidate?.hasChanges ? (
             <Button
@@ -243,42 +540,70 @@ function installedEntry(params: {
           ) : null}
         </Row>
 
-        {!uninstallable ? (
+        {entry.ownership === 'orca' ? (
           <Text size="xs" muted>
-            {entry.ownership === 'orca'
-              ? t(
-                  'Orca 全局托管的条目由 Orca 自己的 MCP 列表维护，此处只读。',
-                  'Orca-managed entries are owned by Orca’s own MCP list and stay read-only here.'
-                )
-              : t(
-                  '手动写入的条目不会被本插件删除。',
-                  'Manually written entries are never removed by this plugin.'
-                )}
+            {t(
+              'Orca 全局托管的条目由 Orca 自己的 MCP 列表维护，此处只读；仍可复制到其它 Agent。',
+              'Orca-managed entries are owned by Orca’s own MCP list and stay read-only here; you can still copy one to another agent.'
+            )}
           </Text>
         ) : null}
 
         {params.confirmOpen ? (
-          <Box border padding="sm" radius="sm">
-            <Stack gap="xs">
-              <Text size="xs">
-                {t('确认卸载？会先备份该 Agent 的配置文件。', 'Uninstall? The agent config file is backed up first.')}
-              </Text>
-              <Row gap="sm" align="center" wrap>
-                <Button
-                  size="xs"
-                  tone="danger"
-                  icon="delete"
-                  disabled={params.busy}
-                  onPress={() => void uninstallEntry(entry.agentId, entry.name)}
-                >
-                  {t('确认卸载', 'Confirm uninstall')}
-                </Button>
-                <Button size="xs" variant="ghost" onPress={() => set(uninstallConfirmAtom, null)}>
-                  {t('取消', 'Cancel')}
-                </Button>
-              </Row>
-            </Stack>
-          </Box>
+          manual ? (
+            <Callout
+              tone="warning"
+              title={t(
+                '该条目是手动 / 外部安装的',
+                'This entry was installed manually or externally'
+              )}
+            >
+              <Stack gap="xs">
+                <Text size="xs">
+                  {t(
+                    `该条目并非由 MCP Market 安装。确认卸载会先为 ${agentName(entry.agentId)} 的整个配置文件生成快照备份，然后仅删除该条目。`,
+                    `This entry was not installed by MCP Market. Confirming first takes a full snapshot backup of ${agentName(entry.agentId)}’s config file, then removes only this entry.`
+                  )}
+                </Text>
+                <Row gap="sm" align="center" wrap>
+                  <Button
+                    size="xs"
+                    tone="danger"
+                    icon="delete"
+                    disabled={params.busy}
+                    onPress={() => void uninstallEntry(entry.agentId, entry.name)}
+                  >
+                    {t('确认卸载', 'Confirm uninstall')}
+                  </Button>
+                  <Button size="xs" variant="ghost" onPress={() => set(uninstallConfirmAtom, null)}>
+                    {t('取消', 'Cancel')}
+                  </Button>
+                </Row>
+              </Stack>
+            </Callout>
+          ) : (
+            <Box border padding="sm" radius="sm">
+              <Stack gap="xs">
+                <Text size="xs">
+                  {t('确认卸载？会先备份该 Agent 的配置文件。', 'Uninstall? The agent config file is backed up first.')}
+                </Text>
+                <Row gap="sm" align="center" wrap>
+                  <Button
+                    size="xs"
+                    tone="danger"
+                    icon="delete"
+                    disabled={params.busy}
+                    onPress={() => void uninstallEntry(entry.agentId, entry.name)}
+                  >
+                    {t('确认卸载', 'Confirm uninstall')}
+                  </Button>
+                  <Button size="xs" variant="ghost" onPress={() => set(uninstallConfirmAtom, null)}>
+                    {t('取消', 'Cancel')}
+                  </Button>
+                </Row>
+              </Stack>
+            </Box>
+          )
         ) : null}
 
         {params.driftOpen ? (
@@ -313,6 +638,10 @@ function installedEntry(params: {
             {uninstallResultText(t, result)}
           </Text>
         ) : null}
+
+        {syncOpen && params.sync
+          ? syncDrawer({ t, entry, data: params.data, draft: params.sync })
+          : null}
 
         {diffOpen && params.updateDraft
           ? updateDiffView(t, params.updateDraft, params.updateResult, params.updateBusy)
@@ -384,6 +713,7 @@ function updateSummary(
 function agentGroup(params: {
   t: Translate
   agent: AgentInstallScanResult
+  data: ListInstalledOutput
   active: boolean
   candidates: readonly UpdateCandidate[]
   confirmKey: string | null
@@ -393,6 +723,8 @@ function agentGroup(params: {
   updateDraft: UpdateDraft | null
   updateResult: UpdateResult | null
   updateBusy: boolean
+  sync: SyncDraft | null
+  exportSelection: readonly string[]
 }): OrcaNode {
   const { t, agent } = params
   return (
@@ -432,6 +764,7 @@ function agentGroup(params: {
           return installedEntry({
             t,
             entry,
+            data: params.data,
             updateCandidate:
               params.candidates.find(
                 (candidate) =>
@@ -443,9 +776,159 @@ function agentGroup(params: {
             uninstallResult: params.uninstallResult,
             updateDraft: params.updateDraft,
             updateResult: params.updateResult,
-            updateBusy: params.updateBusy
+            updateBusy: params.updateBusy,
+            sync: params.sync,
+            exportSelected: params.exportSelection.includes(key)
           })
         })}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+/** 顶部紧凑区：多选已安装条目，生成可直接粘贴到 Orca 全局 MCP 的 mcpServers JSON。 */
+function GlobalJsonPanel(): OrcaNode {
+  const t = translator()
+  const data = read(installedAtom)
+  const selection = read(exportSelectionAtom)
+  const includeSecrets = read(exportIncludeSecretsAtom)
+  const result = read(exportResultAtom)
+  const loading = read(exportBusyAtom)
+  const error = read(exportErrorAtom)
+  const saveNotice = read(exportSaveNoticeAtom)
+  const open = read(exportPanelOpenAtom)
+  const validKeys = new Set(installedEntryKeys(data))
+  const selected = selection.filter((key) => validKeys.has(key))
+
+  return (
+    <Collapsible
+      title={t('生成全局 mcpServers JSON', 'Export Global JSON')}
+      description={t(
+        `已勾选 ${selected.length} / ${validKeys.size} 个条目`,
+        `${selected.length} of ${validKeys.size} entries selected`
+      )}
+      open={open}
+      onChange={(next) => {
+        set(exportPanelOpenAtom, next)
+      }}
+    >
+      <Stack gap="sm">
+        <Row gap="xs" align="center" wrap justify="between">
+          <Row gap="xs" align="center" wrap>
+            <Badge tone={selected.length > 0 ? 'accent' : 'neutral'}>
+              {t(`${selected.length} 个已选`, `${selected.length} selected`)}
+            </Badge>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="check"
+              onPress={() => {
+                selectAllForExport(data)
+              }}
+            >
+              {t('全选当前列表', 'Select all')}
+            </Button>
+            <Button size="xs" variant="ghost" onPress={clearExportSelection}>
+              {t('清空勾选', 'Clear')}
+            </Button>
+          </Row>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="code"
+            disabled={loading || selected.length === 0}
+            onPress={() => void generateGlobalJson(data)}
+          >
+            {loading ? t('生成中…', 'Generating…') : t('生成全局 JSON', 'Generate Global JSON')}
+          </Button>
+        </Row>
+        <Switch
+          label={t(
+            '包含原始字面密钥（默认转为 ${VAR} 占位符）',
+            'Include literal secrets (default replaces with ${VAR})'
+          )}
+          checked={includeSecrets}
+          onChange={(checked) => {
+            setExportIncludeSecrets(checked)
+          }}
+        />
+        <Text size="xs" muted>
+          {t(
+            '在下方条目卡片上勾选，再生成；默认把字面密钥替换为 ${VAR} 占位符。',
+            'Tick the checkboxes on the entry cards below, then generate; literal secrets become ${VAR} placeholders by default.'
+          )}
+        </Text>
+        {error ? (
+          <Text size="xs" tone="danger">
+            {error}
+          </Text>
+        ) : null}
+        {result ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              {t(
+                `已生成 ${result.serverCount} 个服务器条目`,
+                `Generated ${result.serverCount} server entries`
+              )}
+            </Text>
+            <CodeView language="json" code={result.jsonText} maxHeight="md" />
+            {result.redactedEnvVars.length > 0 ? (
+              <Text size="xs" tone="warning">
+                {t(
+                  `已自动转为 \${VAR} 占位符: ${result.redactedEnvVars.join(', ')}`,
+                  `Automatically converted to \${VAR} placeholders: ${result.redactedEnvVars.join(', ')}`
+                )}
+              </Text>
+            ) : null}
+            {result.conflicts.length > 0 ? (
+              <Callout tone="warning" title={t('同名冲突已重命名', 'Name conflicts renamed')}>
+                <Stack gap="xs">
+                  {result.conflicts.map((conflict) => (
+                    <Text key={conflict} size="xs">
+                      {conflict}
+                    </Text>
+                  ))}
+                </Stack>
+              </Callout>
+            ) : null}
+            {result.warnings.length > 0 ? (
+              <Callout tone="warning" title={t('导出警告', 'Export warnings')}>
+                <Stack gap="xs">
+                  {result.warnings.map((warning) => (
+                    <Text key={warning} size="xs">
+                      {warning}
+                    </Text>
+                  ))}
+                </Stack>
+              </Callout>
+            ) : null}
+            <Row gap="xs" align="center" wrap>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="download"
+                onPress={() => void saveGlobalJson(result.jsonText)}
+              >
+                {t('保存为 .json 文件', 'Save .json file')}
+              </Button>
+              <Text size="xs" muted>
+                {t(
+                  '粘贴到 Orca 设置 → 全局 MCP 即可导入。',
+                  'Paste it into Orca Settings → Global MCP to import.'
+                )}
+              </Text>
+              {saveNotice ? (
+                <Text size="xs" muted>
+                  {saveNotice === 'saved'
+                    ? t('已保存', 'Saved')
+                    : saveNotice === 'cancelled'
+                      ? t('已取消', 'Cancelled')
+                      : t('保存失败', 'Save failed')}
+                </Text>
+              ) : null}
+            </Row>
+          </Stack>
+        ) : null}
       </Stack>
     </Collapsible>
   )
@@ -467,6 +950,9 @@ export function InstalledTab(): OrcaNode {
   const driftKey = read(uninstallDriftAtom)
   const busyKey = read(uninstallBusyAtom)
   const uninstallResult = read(uninstallResultAtom)
+  const sync = read(syncDraftAtom)
+  const syncNotice = read(syncNoticeAtom)
+  const exportSelection = read(exportSelectionAtom)
 
   if (!data && loading) {
     return (
@@ -513,6 +999,35 @@ export function InstalledTab(): OrcaNode {
               {t('重试', 'Retry')}
             </Button>
           </Row>
+        </Callout>
+      ) : null}
+
+      <GlobalJsonPanel />
+
+      {syncNotice ? (
+        <Callout
+          tone={syncNotice.removed ? 'success' : 'warning'}
+          title={
+            syncNotice.removed
+              ? t('来源条目已迁移移除', 'Source entry moved')
+              : t('来源条目未移除', 'Source entry kept')
+          }
+        >
+          <Stack gap="xs">
+            <Text size="xs">
+              {syncNotice.removed
+                ? t(
+                    `已将 ${syncNotice.serverName} 从 ${agentName(syncNotice.fromAgentId)} 移除${syncNotice.backupId ? `（备份 ${syncNotice.backupId}）` : ''}。`,
+                    `Removed ${syncNotice.serverName} from ${agentName(syncNotice.fromAgentId)}${syncNotice.backupId ? ` (backup ${syncNotice.backupId})` : ''}.`
+                  )
+                : (syncNotice.message ?? t('来源条目已保留', 'The source entry was kept'))}
+            </Text>
+            <Row>
+              <Button size="xs" variant="ghost" onPress={dismissSyncNotice}>
+                {t('关闭提示', 'Dismiss')}
+              </Button>
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 
@@ -576,6 +1091,7 @@ export function InstalledTab(): OrcaNode {
             {agentGroup({
               t,
               agent,
+              data,
               active: activeAgents.has(agent.agentId),
               candidates,
               confirmKey,
@@ -584,7 +1100,9 @@ export function InstalledTab(): OrcaNode {
               uninstallResult,
               updateDraft,
               updateResult,
-              updateBusy
+              updateBusy,
+              sync,
+              exportSelection
             })}
           </Box>
         ))}

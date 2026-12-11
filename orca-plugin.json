@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mcp-market",
   "name": "MCP Market",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Discover, install, update, and manage MCP servers across 8 local AI coding agents.",
   "author": {
     "name": "Owen Qiao",

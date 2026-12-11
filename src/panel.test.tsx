@@ -1,14 +1,16 @@
 // 面板端到端测试：用 `orca/testing` 的真实运行时 + mock 宿主/Worker 覆盖三条主流程与异常态。
 import { assert, hostError, mockHost, mount, test } from 'orca/testing'
-import type { TestElement, TestPanel } from 'orca/testing'
+import type { TestElement, TestPanel, TestQuery } from 'orca/testing'
 import * as panel from './panel'
 import {
   backupsFixture,
   detailsFixture,
+  exportGlobalJsonFrom,
   installedFixture,
   planFixture,
   searchFixture,
   settingsFixture,
+  syncInstalledState,
   updatesFixture
 } from './fixtures.ts'
 import type {
@@ -17,6 +19,8 @@ import type {
   BackupRecord,
   CatalogServerDetails,
   CheckUpdatesOutput,
+  ExportGlobalJsonInput,
+  ExportGlobalJsonOutput,
   InstallOutput,
   InstallPayload,
   ListInstalledOutput,
@@ -26,6 +30,8 @@ import type {
   RestoreBackupOutput,
   SearchInput,
   SearchOutput,
+  SyncInput,
+  SyncOutput,
   UninstallInput,
   UninstallOutput
 } from './protocol.ts'
@@ -43,6 +49,8 @@ interface HostOptions {
   uninstall?: (input: UninstallInput) => UninstallOutput
   updates?: CheckUpdatesOutput
   applyUpdate?: (input: ApplyUpdateInput) => ApplyUpdateOutput
+  sync?: (input: SyncInput) => SyncOutput
+  exportGlobalJson?: (input: ExportGlobalJsonInput) => ExportGlobalJsonOutput
 }
 
 interface RecordedCall {
@@ -60,6 +68,8 @@ function makeHost(options: HostOptions = {}): {
     calls.push({ name, input })
   }
   let installedAttempts = 0
+  // 有状态：mcp.sync 的默认实现会真实改动这份列表，让“迁移后来源消失”可被断言
+  const installedState: ListInstalledOutput = options.installed ?? installedFixture()
 
   const host = mockHost({
     requests: {
@@ -69,7 +79,7 @@ function makeHost(options: HostOptions = {}): {
         if (options.installedFailureOnce && installedAttempts === 1) {
           throw options.installedFailureOnce
         }
-        return options.installed ?? installedFixture()
+        return installedState
       },
       'mcp.getSettings': () => {
         record('mcp.getSettings')
@@ -114,6 +124,16 @@ function makeHost(options: HostOptions = {}): {
           backupId: 'backup-test',
           requiresRestartAgents: [input.agentId]
         }
+      },
+      'mcp.sync': (input: SyncInput) => {
+        record('mcp.sync', input)
+        if (options.sync) return options.sync(input)
+        return syncInstalledState(input, installedState)
+      },
+      'mcp.exportGlobalJson': (input: ExportGlobalJsonInput) => {
+        record('mcp.exportGlobalJson', input)
+        if (options.exportGlobalJson) return options.exportGlobalJson(input)
+        return exportGlobalJsonFrom(input, installedState)
       },
       'mcp.checkUpdates': () => {
         record('mcp.checkUpdates')
@@ -173,6 +193,13 @@ function lastInput(calls: RecordedCall[], name: string): unknown {
   return inputs[inputs.length - 1]
 }
 
+/** 在指定卡片（路径包含 `key`）内定位元素，避免同名条目（github × 3）互相干扰。 */
+function inCard(view: TestPanel, query: TestQuery, key: string): TestElement {
+  const hit = view.findAll(query).find((element) => element.path.includes(key))
+  assert.ok(hit, `element inside ${key} not found: ${JSON.stringify(query)}`)
+  return hit
+}
+
 test('installed tab groups all 8 agents with ownership badges, active hint and isolated parse error', async () => {
   const { host } = makeHost()
   const view = await mount(panel, { host })
@@ -182,7 +209,7 @@ test('installed tab groups all 8 agents with ownership badges, active hint and i
   assert.deepEqual(view.refusals, [])
 
   assert.ok(view.find({ text: 'MCP Market' }), 'header title')
-  assert.ok(view.find({ text: /6 installed · 3 managed/ }), 'stats badge')
+  assert.ok(view.find({ text: /8 installed · 3 managed/ }), 'stats badge')
 
   // 8 个 Agent 分组（配置路径每个 Agent 唯一，覆盖空分组与解析失败的分组）
   const fixture = installedFixture()
@@ -203,11 +230,11 @@ test('installed tab groups all 8 agents with ownership badges, active hint and i
   // 解析错误仅隔离该 Agent
   assert.ok(view.find({ text: exact('YAML 解析失败（第 3 行）：重复的键 mcpServers') }), 'parse error')
 
-  // orca / manual 条目的卸载按钮必须禁用
+  // 只有 orca 条目的卸载按钮禁用；manual 条目可卸载（但需先确认快照备份）
   const uninstallButtons = view.findAll({ role: 'button', text: 'Uninstall' })
-  assert.equal(uninstallButtons.length, 6)
-  assert.equal(uninstallButtons.filter((element) => element.disabled).length, 3)
-  assert.equal(uninstallButtons.filter((element) => !element.disabled).length, 3)
+  assert.equal(uninstallButtons.length, 8)
+  assert.equal(uninstallButtons.filter((element) => element.disabled).length, 1)
+  assert.equal(uninstallButtons.filter((element) => !element.disabled).length, 7)
 
   await view.unmount()
 })
@@ -220,7 +247,7 @@ test('empty agent groups can be hidden and shown again', async () => {
   assert.ok(view.find({ text: exact(grokPath) }), 'empty group visible by default')
   await view.toggle({ role: 'switch', label: 'Show empty agents' })
   assert.equal(view.find({ text: exact(grokPath) }), null, 'empty group hidden')
-  assert.ok(view.find({ text: /4 agents without servers are hidden/ }))
+  assert.ok(view.find({ text: /3 agents without servers are hidden/ }))
 
   await view.toggle({ role: 'switch', label: 'Show empty agents' })
   assert.ok(view.find({ text: exact(grokPath) }), 'empty group restored')
@@ -264,9 +291,9 @@ test('switching tabs renders discover results with transparent trust signals', a
   // 切到数据源页
   await view.select({ role: 'tablist' }, 'sources')
   assert.ok(view.find({ label: 'Enable Smithery' }))
-  assert.ok(view.find({ text: /4 backup records/ }))
+  assert.ok(view.find({ text: /6 backup records/ }))
   await view.select({ role: 'tablist' }, 'installed')
-  assert.ok(view.find({ text: /6 installed · 3 managed/ }))
+  assert.ok(view.find({ text: /8 installed · 3 managed/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -483,7 +510,7 @@ test('sources tab persists settings and restores a backup with confirmation', as
   const view = await mount(panel, { host })
   await view.select({ role: 'tablist' }, 'sources')
 
-  assert.ok(view.find({ text: /4 backup records/ }))
+  assert.ok(view.find({ text: /6 backup records/ }))
   assert.ok(view.find({ text: 'Before install' }))
   assert.ok(view.find({ text: 'Before overwrite' }))
 
@@ -527,7 +554,7 @@ test('installed tab shows a failure state and recovers on retry', async () => {
   assert.ok(view.find({ text: '配置目录不可读' }))
 
   await view.press(button(view, 'Retry'))
-  assert.ok(view.find({ text: /6 installed · 3 managed/ }))
+  assert.ok(view.find({ text: /8 installed · 3 managed/ }))
   assert.ok(view.find({ text: exact('C:\\Users\\you\\.codex\\config.toml') }))
   await view.unmount()
 })
@@ -542,7 +569,18 @@ test('zh-CN locale renders Chinese copy', async () => {
   assert.ok(view.find({ text: '当前活跃' }), 'active badge')
   assert.ok(view.find({ text: '刷新' }), 'refresh button')
   assert.ok(view.find({ text: '检查更新' }), 'check updates button')
-  assert.ok(view.find({ text: /共 6 个服务器/ }), 'counts summary')
+  assert.ok(view.find({ text: /共 8 个服务器/ }), 'counts summary')
+  // v0.2.0 新文案
+  assert.ok(view.find({ text: '转换 / 同步' }), 'convert / sync button')
+  assert.equal(
+    view.findAll({ type: 'Collapsible', label: '生成全局 mcpServers JSON' }).length,
+    1,
+    'global JSON panel'
+  )
+  assert.ok(
+    view.find({ text: '分布：Codex、Cursor、Antigravity（有差异）' }),
+    'cross-agent deployment summary in zh'
+  )
   await view.unmount()
 })
 
@@ -666,4 +704,245 @@ test('installer drawer renders inline inside Discover card and Manual add sectio
 
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+// ---------------------------------------------------------------- v0.2.0
+
+test('manual entries uninstall only after a warning that the whole config file is snapshotted', async () => {
+  const { host, calls } = makeHost()
+  const view = await mount(panel, { host })
+
+  // 8 个条目：仅 Orca 全局条目只读，手动 / 外部条目可卸载
+  const uninstallButtons = view.findAll({ role: 'button', text: 'Uninstall' })
+  assert.equal(uninstallButtons.length, 8)
+  assert.equal(uninstallButtons.filter((element) => element.disabled).length, 1)
+  const orcaButton = inCard(view, { role: 'button', text: 'Uninstall' }, 'codex::orca-global')
+  assert.equal(orcaButton.disabled, true)
+  assert.ok(view.find({ text: /stay read-only here; you can still copy one to another agent/ }))
+
+  // 手动条目：展开内联警告，尚未发出任何卸载请求
+  await view.press(button(view, 'Uninstall', 'cursor::handwritten-sse'))
+  assert.ok(view.find({ text: /This entry was installed manually or externally/ }))
+  assert.ok(view.find({ text: /full snapshot backup of Cursor/ }))
+  assert.equal(calls.filter((call) => call.name === 'mcp.uninstall').length, 0)
+
+  // 取消不产生请求
+  await view.press(button(view, 'Cancel'))
+  assert.equal(view.find({ text: /installed manually or externally/ }), null)
+  assert.equal(calls.filter((call) => call.name === 'mcp.uninstall').length, 0)
+
+  // 再次确认后才调用 uninstallEntry
+  await view.press(button(view, 'Uninstall', 'cursor::handwritten-sse'))
+  await view.press(button(view, 'Confirm uninstall'))
+  assert.deepEqual(calls.find((call) => call.name === 'mcp.uninstall')?.input, {
+    agentId: 'cursor',
+    serverName: 'handwritten-sse'
+  })
+  assert.ok(view.find({ text: 'Uninstalled (backup created)' }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('convert/sync drawer shows cross-agent status, presets, conflict policy and per-target results', async () => {
+  const { host, calls } = makeHost()
+  const view = await mount(panel, { host })
+
+  // 同名条目分布在 3 个 Agent，且配置存在差异
+  assert.ok(view.find({ text: 'Deployed: Codex, Cursor, Antigravity (differs)' }))
+
+  await view.press(button(view, 'Convert / Sync', 'codex::github'))
+
+  // 来源禁用；其它 Agent 带跨 Agent 状态后缀
+  const source = view.find({ role: 'checkbox', label: 'Codex (Source)' })
+  assert.ok(source, 'source checkbox')
+  assert.equal(source.disabled, true)
+  assert.equal(source.props.checked, true, 'source is always checked')
+  assert.ok(view.find({ role: 'checkbox', label: 'Cursor (Installed · identical)' }))
+  assert.ok(view.find({ role: 'checkbox', label: 'Antigravity (Installed · differs)' }))
+  assert.ok(view.find({ role: 'checkbox', label: 'Grok (Not installed)' }))
+  assert.ok(view.find({ role: 'checkbox', label: 'DSH (Not installed)' }))
+
+  // 预置 1：分发到全部 8 个 Agent（排除来源自身）
+  await view.press(button(view, 'All 8 Agents'))
+  for (const label of [
+    'Grok (Not installed)',
+    'Cursor (Installed · identical)',
+    'Antigravity (Installed · differs)',
+    'DSH (Not installed)'
+  ]) {
+    assert.equal(view.valueOf({ role: 'checkbox', label }), true, label)
+  }
+  assert.ok(view.find({ text: '7 targets selected' }))
+
+  // 预置 3：清空选择
+  await view.press(button(view, 'Clear'))
+  assert.equal(view.valueOf({ role: 'checkbox', label: 'Grok (Not installed)' }), false)
+  assert.ok(view.find({ text: '0 targets selected' }))
+
+  // 预置 2：对齐差异副本 → 只勾差异者并切到覆盖策略
+  await view.press(button(view, 'Align differing copies'))
+  assert.equal(view.valueOf({ role: 'checkbox', label: 'Antigravity (Installed · differs)' }), true)
+  assert.equal(view.valueOf({ role: 'checkbox', label: 'Cursor (Installed · identical)' }), false)
+  assert.equal(view.valueOf({ label: 'Sync conflict policy' }), 'overwrite')
+
+  await view.press(button(view, 'Run sync'))
+  assert.deepEqual(lastInput(calls, 'mcp.sync'), {
+    fromAgentId: 'codex',
+    serverName: 'github',
+    targetAgents: ['antigravity'],
+    conflictPolicy: 'overwrite'
+  })
+
+  // 逐目标结果（含 backupId）与重启提示
+  const results = view.find({ role: 'grid', label: 'Sync results' })
+  assert.ok(results, 'sync results table')
+  assert.match(results.text, /Installed/)
+  assert.match(results.text, /backup-sync-antigravity/)
+  assert.ok(view.find({ text: /Start a new session \(restart the agent\) for Antigravity/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('move is opt-in, gated for drifted sources, and unavailable for Orca-managed entries', async () => {
+  const state = installedFixture()
+  const { host, calls } = makeHost({
+    installed: state,
+    sync: (input) => syncInstalledState(input, state)
+  })
+  const view = await mount(panel, { host })
+
+  // 托管条目：迁移默认未勾选，勾选后才随请求发送 removeSource
+  await view.press(button(view, 'Convert / Sync', 'codex::github'))
+  const moveBox = view.find({
+    role: 'checkbox',
+    label: 'Remove original after transfer (Move, auto-backed up)'
+  })
+  assert.ok(moveBox, 'move checkbox')
+  assert.equal(view.valueOf(moveBox), false, 'move is unchecked by default')
+  await view.press(button(view, 'Align differing copies'))
+  await view.toggle(moveBox)
+  await view.press(button(view, 'Run sync'))
+  const moveInput = lastInput(calls, 'mcp.sync') as SyncInput
+  assert.equal(moveInput.removeSource, true)
+  assert.equal(moveInput.forceRemoveSource, undefined)
+
+  // 迁移成功后来源卡片消失，备份 ID 在面板级回声
+  assert.equal(
+    view.findAll({ role: 'button', text: 'Uninstall' }).filter((el) => el.path.includes('codex::github')).length,
+    0,
+    'source card disappears after a move'
+  )
+  assert.ok(view.find({ text: /Removed github from Codex \(backup backup-move-codex\)/ }))
+  assert.ok(view.find({ text: /Source entry moved/ }))
+
+  // 已修改的来源：必须显式勾选强制迁移，否则不能执行
+  await view.press(button(view, 'Convert / Sync', 'cursor::postgres-local'))
+  await view.toggle({ role: 'checkbox', label: 'Grok (Not installed)' })
+  await view.toggle({
+    role: 'checkbox',
+    label: 'Remove original after transfer (Move, auto-backed up)'
+  })
+  assert.ok(view.find({ text: /A move removes the source entry, but it drifted/ }))
+  assert.equal(button(view, 'Run sync').disabled, true)
+
+  await view.toggle({ role: 'checkbox', label: 'Force move modified original' })
+  assert.equal(button(view, 'Run sync').disabled, false)
+  await view.press(button(view, 'Run sync'))
+  const driftMove = lastInput(calls, 'mcp.sync') as SyncInput
+  assert.equal(driftMove.fromAgentId, 'cursor')
+  assert.equal(driftMove.serverName, 'postgres-local')
+  assert.deepEqual(driftMove.targetAgents, ['grok'])
+  assert.equal(driftMove.removeSource, true)
+  assert.equal(driftMove.forceRemoveSource, true)
+
+  // Orca 托管条目只能复制：迁移复选框禁用并给出说明
+  await view.press(button(view, 'Convert / Sync', 'codex::orca-global'))
+  const orcaMove = view.find({
+    role: 'checkbox',
+    label: 'Remove original after transfer (Move, auto-backed up)'
+  })
+  assert.ok(orcaMove)
+  assert.equal(orcaMove.disabled, true)
+  assert.ok(view.find({ text: /can only be copied to another agent, never moved/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('multi-select global JSON export redacts literals, saves the file and honours the secrets toggle', async () => {
+  const { host, calls } = makeHost()
+  const view = await mount(panel, { host })
+
+  // 多选：codex::github 与 copilot::exa
+  await view.toggle(inCard(view, { role: 'checkbox', label: 'Select github' }, 'codex::github'))
+  await view.toggle(inCard(view, { role: 'checkbox', label: 'Select exa' }, 'copilot::exa'))
+  await view.toggle(view.findAll({ type: 'Collapsible', label: 'Export Global JSON' })[0]!)
+  assert.ok(view.find({ text: '2 selected' }), 'selected count badge')
+
+  await view.press(button(view, 'Generate Global JSON'))
+  assert.deepEqual(lastInput(calls, 'mcp.exportGlobalJson'), {
+    selections: [
+      { agentId: 'codex', serverName: 'github' },
+      { agentId: 'copilot', serverName: 'exa' }
+    ],
+    includeSecrets: false
+  })
+  assert.ok(view.find({ text: 'Generated 2 server entries' }))
+
+  const code = view.find({ type: 'CodeView' })
+  assert.ok(code, 'CodeView output')
+  const codeText = `${code.text} ${String(code.props.code ?? '')}`
+  assert.match(codeText, /mcpServers/)
+  assert.match(codeText, /"command"/)
+  // 字面密钥默认转成 ${VAR} 占位符
+  assert.match(codeText, /\$\{X_API_KEY\}/)
+  assert.ok(view.find({ text: /Automatically converted to \$\{VAR\} placeholders: X_API_KEY/ }))
+
+  // 保存为 .json 文件
+  await view.press(button(view, 'Save .json file'))
+  const saves = host.callsOf('files.saveAs') as {
+    suggestedName: string
+    mimeType: string
+    data: string
+  }[]
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0]!.suggestedName, 'orca-global-mcp.json')
+  assert.equal(saves[0]!.mimeType, 'application/json')
+  assert.match(saves[0]!.data, /mcpServers/)
+  assert.ok(view.find({ text: 'Saved' }))
+
+  // 勾选“包含原始字面密钥”后重新生成，不再出现脱敏提示
+  await view.toggle({
+    role: 'switch',
+    label: 'Include literal secrets (default replaces with ${VAR})'
+  })
+  await view.press(button(view, 'Generate Global JSON'))
+  assert.equal((lastInput(calls, 'mcp.exportGlobalJson') as ExportGlobalJsonInput).includeSecrets, true)
+  assert.equal(view.find({ text: /Automatically converted to \$\{VAR\}/ }), null)
+
+  // 全选 / 清空 + 卡片级“导出 JSON”快捷入口
+  await view.press(button(view, 'Select all'))
+  assert.ok(view.find({ text: '8 selected' }))
+  await view.press(button(view, 'Clear'))
+  assert.ok(view.find({ text: '0 selected' }))
+  await view.press(button(view, 'Export JSON', 'copilot::exa'))
+  assert.ok(view.find({ text: '1 selected' }))
+  assert.deepEqual(view.refusals, [])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('sources tab labels sync and move backup snapshots in both locales', async () => {
+  const en = await mount(panel, { host: makeHost().host })
+  await en.select({ role: 'tablist' }, 'sources')
+  assert.ok(en.find({ text: /6 backup records/ }))
+  assert.ok(en.find({ text: 'Before sync' }))
+  assert.ok(en.find({ text: 'Before move' }))
+  await en.unmount()
+
+  const zh = await mount(panel, { host: makeHost().host, locale: 'zh-CN' })
+  await zh.select({ role: 'tablist' }, 'sources')
+  assert.ok(zh.find({ text: '同步前快照' }))
+  assert.ok(zh.find({ text: '迁移前快照' }))
+  assert.deepEqual(zh.errors, [])
+  await zh.unmount()
 })
